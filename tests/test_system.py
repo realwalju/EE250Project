@@ -382,7 +382,7 @@ def test_eink_render():
 
 
 # ---------- detector ----------
-from detector import ConfirmFilter, KillCounter  # noqa: E402
+from detector import ConfirmFilter, KillCounter, KillMerger  # noqa: E402
 
 
 def test_confirm_filter_counts_each_appearance_once():
@@ -469,6 +469,38 @@ def test_kill_counter_ignores_a_flickering_banner():
 
 def test_kill_counter_counts_a_new_kill_after_the_last_one_faded():
     assert _feed(KillCounter(), [1, 1, 1] + [0] * 12 + [1, 1]) == 2   # 1.8 s apart
+
+
+def test_banner_then_delayed_popup_is_one_kill():
+    m = KillMerger()
+    assert m.add("banner", 1, 100.0) == 1   # ELIMINATION! banner
+    assert m.add("popup", 1, 105.5) == 0    # +600 ENEMY ELIMINATED 5.5 s later
+    assert m.add("banner", 1, 130.0) == 1   # next kill
+    assert m.add("popup", 1, 135.5) == 0
+
+
+def test_double_elim_then_two_popups_is_two_kills():
+    m = KillMerger()
+    assert m.add("banner", 1, 0.0) + m.add("banner", 1, 1.0) == 2   # ELIMINATION! -> DOUBLE ELIM!
+    assert m.add("popup", 2, 6.0) == 0
+
+
+def test_kill_caught_by_only_one_source_still_counts():
+    m = KillMerger()
+    assert m.add("popup", 1, 50.0) == 1     # banner missed
+    assert m.add("banner", 1, 80.0) == 1    # popup missed (30 s later: a different kill)
+    assert m.add("popup", 1, 85.5) == 0     # ...and that kill's popup shows up
+
+
+def test_popup_never_swallows_a_later_banner():
+    m = KillMerger()
+    assert m.add("popup", 1, 10.0) == 1     # kill A: banner missed, popup seen
+    assert m.add("banner", 1, 13.0) == 1    # kill B right after: still counts
+
+
+def test_two_real_kills_with_banners_both_count():
+    m = KillMerger()
+    assert m.add("banner", 1, 0.0) + m.add("banner", 1, 5.5) == 2   # different names
 
 
 def test_one_kill_shown_in_steps_counts_once():

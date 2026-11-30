@@ -314,9 +314,13 @@ class Detection(dict):
     """{event: best score} plus kill counting info:
     kills      - kills on screen right now (banner level / popup count)
     kills_hold - same, at the lower "still there" threshold
-    kill_score - best elim template score."""
-    kills = kills_hold = 0
-    kill_score = 0.0
+    kill_score - best elim template score
+    banner, banner_hold, banner_score - the same for the banner/centre text only
+    popup, popup_hold, popup_score    - the same for the "ENEMY ELIMINATED" popups only
+    (Fortnite shows the popup ~5 s after the banner for the same kill, so
+    the two are counted separately and matched up by KillMerger.)"""
+    kills = kills_hold = banner = banner_hold = popup = popup_hold = 0
+    kill_score = banner_score = popup_score = 0.0
 
 
 def detect(frame_bgr, templates, pool=None, skip=()):
@@ -349,13 +353,18 @@ def detect(frame_bgr, templates, pool=None, skip=()):
             continue
         if tmpl.popup:
             popup_peaks += [(y, s, h) for y, s in peaks]
+            scores.popup_score = max(scores.popup_score, score)
         else:
+            scores.banner_score = max(scores.banner_score, score)
             level = max(level, tmpl.level if score >= thr else 0)
             level_hold = max(level_hold, tmpl.level if score >= hold else 0)
     if "elim" in scores:
         scores.kill_score = scores["elim"]
-        scores.kills = max(level, _count_popups([p for p in popup_peaks if p[1] >= thr]))
-        scores.kills_hold = max(level_hold, _count_popups(popup_peaks), scores.kills)
+        scores.banner, scores.banner_hold = level, max(level, level_hold)
+        scores.popup = _count_popups([p for p in popup_peaks if p[1] >= thr])
+        scores.popup_hold = max(scores.popup, _count_popups(popup_peaks))
+        scores.kills = max(scores.banner, scores.popup)
+        scores.kills_hold = max(scores.banner_hold, scores.popup_hold)
 
     # Knocked needs the bar to actually be red, not just bar-shaped
     if "knocked" in scores and red_fraction(frame_bgr, SEARCH_REGIONS["knocked"]) < KNOCKED_MIN_RED:
@@ -464,6 +473,29 @@ class KillCounter:
         return new
 
 
+class KillMerger:
+    """Fortnite announces every kill twice: the "ELIMINATION!" banner right
+    away, then a "+600 ENEMY ELIMINATED" XP popup ~5 s later (after the
+    screen has cleared). Each is counted by its own KillCounter. Banners
+    always count; a popup within `window` seconds after a banner kill that no
+    popup has matched yet is the same kill. A popup with no banner before it
+    (the banner was missed) still counts."""
+
+    def __init__(self, window=10.0):
+        self.window = window
+        self.unmatched = []  # times of banner kills still waiting for their popup
+
+    def add(self, source, n, now):
+        """n new kills from `source` ("banner" or "popup"). Returns how many are new."""
+        self.unmatched = [t for t in self.unmatched if now - t < self.window]
+        if source == "banner":
+            self.unmatched += [now] * n
+            return n
+        matched = min(n, len(self.unmatched))
+        del self.unmatched[:matched]
+        return n - matched
+
+
 # ---------- PC activity (Windows) ----------
 def active_window_title():
     if sys.platform != "win32":
@@ -542,7 +574,7 @@ def run_live(args, templates):
             client.publish(topic, json.dumps(payload))
 
     confirm = ConfirmFilter(frames=CONFIRM_FRAMES, cooldown=COOLDOWNS, end_after=END_AFTER)
-    kills = KillCounter()
+    banner_kills, popup_kills, merger = KillCounter(), KillCounter(), KillMerger()
     pool = make_pool()
     saver = None
     if args.save_every:
@@ -593,8 +625,13 @@ def run_live(args, templates):
                 spectating = start - last_spectating < SPECTATING_HOLD
                 # Kills are counted separately so back-to-back kills each count
                 if "elim" in scores:
-                    n = kills.update(scores.kills, start, strong=scores.kill_score >= STRONG_SCORE,
-                                     hold=scores.kills_hold)
+                    nb = banner_kills.update(scores.banner, start, strong=scores.banner_score >= STRONG_SCORE,
+                                             hold=scores.banner_hold)
+                    np_ = popup_kills.update(scores.popup, start, strong=scores.popup_score >= STRONG_SCORE,
+                                             hold=scores.popup_hold)
+                    n = merger.add("banner", nb, start) + merger.add("popup", np_, start)
+                    if (nb or np_) and not n:
+                        note(f"elim {'banner' if nb else 'popup'} x{nb or np_} = kill already counted")
                     if n and spectating:
                         print(f"(teammate's elim x{n} while spectating - not sent)")
                         note(f"elim x{n} NOT SENT (spectating)", frame, "elim_spectating")
