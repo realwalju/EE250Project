@@ -433,9 +433,12 @@ class KillCounter:
     A new count must be seen in 2 frames in a row unless its score is strong.
     The count only drops back once the kill messages have been gone (at the
     lower hold threshold) for `settle` seconds, so a flickering banner isn't
-    counted twice, but a fresh kill after the old popups faded is."""
+    counted twice, but a fresh kill after the old popups faded is. One kill's
+    messages can come and go in steps (banner, then "ELIMINATED" text), so
+    `settle` is longer than those gaps; two kills that close together show
+    "DOUBLE ELIM!" anyway, which still counts as 2."""
 
-    def __init__(self, settle=0.4):
+    def __init__(self, settle=1.5):
         self.settle = settle
         self.level = 0        # kills already reported for what's on screen
         self.prev = 0         # count seen in the previous frame
@@ -548,8 +551,28 @@ def run_live(args, templates):
         # slow down detection (fewer frames = short banners get missed)
         from concurrent.futures import ThreadPoolExecutor
         saver = ThreadPoolExecutor(max_workers=1)
-    last_save = last_activity = last_debug = 0.0
+    last_save = last_activity = last_debug = last_log = 0.0
     last_spectating = -1e9
+    log = shots = None
+    if args.log_dir:
+        # A small text log (scores once a second + every event) and a JPEG of
+        # the screen at each event, so a missed or doubled event can be looked
+        # at afterward without recording the whole game.
+        shots = os.path.join(args.log_dir, "shots")
+        os.makedirs(shots, exist_ok=True)
+        log = open(os.path.join(args.log_dir, time.strftime("detector_%Y%m%d_%H%M%S.log")), "a", buffering=1)
+        print(f"logging to {log.name}")
+        if saver is None:
+            from concurrent.futures import ThreadPoolExecutor
+            saver = ThreadPoolExecutor(max_workers=1)
+    peak = {}  # highest score per event since the last log line
+
+    def note(text, frame=None, tag=None):
+        if log:
+            log.write(time.strftime("%H:%M:%S ") + text + "\n")
+            if frame is not None:
+                name = time.strftime("%H%M%S_") + f"{int(time.time() * 1000) % 1000:03d}_{tag}.jpg"
+                saver.submit(cv2.imwrite, os.path.join(shots, name), frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
     frame_no = 0
     loop_times = []
 
@@ -574,10 +597,12 @@ def run_live(args, templates):
                                      hold=scores.kills_hold)
                     if n and spectating:
                         print(f"(teammate's elim x{n} while spectating - not sent)")
+                        note(f"elim x{n} NOT SENT (spectating)", frame, "elim_spectating")
                     elif n:
                         for _ in range(n):
                             publish(T_GAME, {"type": "elim"})
                         print(f"EVENT: elim x{n}  (on screen {scores.kills}, score {scores.kill_score:.2f})")
+                        note(f"EVENT elim x{n} on_screen={scores.kills} score={scores.kill_score:.2f}", frame, "elim")
                 others = {e: s for e, s in scores.items() if e not in ("elim", "spectating")}
                 seen = {e for e, s in others.items() if s >= THRESHOLDS[e]}
                 strong = {e for e in seen if others[e] >= STRONG_SCORE}
@@ -587,6 +612,14 @@ def run_live(args, templates):
                         continue
                     publish(T_GAME, {"type": event})
                     print(f"EVENT: {event}  (score {scores[event]:.2f})")
+                    note(f"EVENT {event} score={scores[event]:.2f}", frame, event)
+                for e, v in scores.items():
+                    peak[e] = max(peak.get(e, 0.0), v)
+                peak["kills"] = max(peak.get("kills", 0), scores.kills)
+                if log and start - last_log >= 1:
+                    last_log = start
+                    note("  ".join(f"{e}={v:.2f}" if e != "kills" else f"kills={v}" for e, v in peak.items()))
+                    peak.clear()
                 if args.debug and start - last_debug >= 1:
                     last_debug = start
                     fps = len(loop_times) / max(sum(loop_times), 1e-6)
@@ -617,6 +650,8 @@ def main():
     parser.add_argument("--save-every", type=float, default=0,
                         help="save a full screenshot every N seconds (for making templates)")
     parser.add_argument("--save-dir", default=os.path.join(HERE, "recordings"))
+    parser.add_argument("--log-dir", default=os.path.join(HERE, "logs"),
+                        help="event log + a screenshot at every event (set to '' to turn off)")
     parser.add_argument("--test", metavar="PATH", help="score a saved screenshot or a folder of them")
     parser.add_argument("--crop", nargs=5, metavar=("SHOT", "X0", "Y0", "X1", "Y1"),
                         help="save a template: box in the screenshot's own pixels (needs --event, --name)")

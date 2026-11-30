@@ -124,6 +124,24 @@ def test_team_win_after_my_death_counts_as_a_win():
     assert hub.match.state == "lobby"
 
 
+def test_squad_win_long_after_my_death_still_counts():
+    hub, _ = make_hub()
+    _game(hub, "match_start", 0)
+    _game(hub, "eliminated", 120)      # out early
+    _game(hub, "victory", 120 + 22 * 60)
+    assert [m["result"] for m in _saved_matches(hub)] == ["win"]
+
+
+def test_late_victory_with_no_match_open_marks_the_last_match_won():
+    hub, _ = make_hub()
+    _game(hub, "match_start", 0)
+    _game(hub, "victory", 900)
+    _game(hub, "victory", 905)         # victory screen seen again: no change
+    hub.match.state = "lobby"
+    saved = _saved_matches(hub)
+    assert len(saved) == 1 and saved[0]["result"] == "win" and "won" not in saved[0]
+
+
 def test_next_bus_after_dying_starts_a_new_match():
     hub, _ = make_hub()
     _game(hub, "match_start", 0)
@@ -450,7 +468,12 @@ def test_kill_counter_ignores_a_flickering_banner():
 
 
 def test_kill_counter_counts_a_new_kill_after_the_last_one_faded():
-    assert _feed(KillCounter(), [1, 1, 1] + [0] * 6 + [1, 1]) == 2
+    assert _feed(KillCounter(), [1, 1, 1] + [0] * 12 + [1, 1]) == 2   # 1.8 s apart
+
+
+def test_one_kill_shown_in_steps_counts_once():
+    # banner fades, then the "ELIMINATED" text shows up 0.75 s later
+    assert _feed(KillCounter(), [1, 1, 1] + [0] * 5 + [1, 1, 1, 0, 0]) == 1
 
 
 def test_kill_counter_needs_two_frames_unless_strong():

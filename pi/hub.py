@@ -95,11 +95,13 @@ class MatchState:
       - a kill means you were rebooted: the same match continues (a knock
         doesn't - the knocked bar can still be on screen after you die)
       - "victory" means your team won: the match result becomes a win
-    A new bus (match_start) or REBOOT_WINDOW without anything ends it.
+    A new bus (match_start) ends it, or MAX_MATCH after it started.
+    A victory with no match open (e.g. the hub restarted mid-game) still
+    counts as a win for the last match if it started within MAX_MATCH.
     """
 
     SAME_BUS = 120          # s: the bus prompt can be detected more than once on the same bus
-    REBOOT_WINDOW = 20 * 60  # s: after this long dead, the match is over for sure
+    MAX_MATCH = 45 * 60      # s: no match lasts longer; your squad can win long after you die
     KNOCK_GAP = 15           # s: a revive takes ~10 s, so knocks closer than this are one knock
 
     def __init__(self, last_match_id=0):
@@ -118,7 +120,7 @@ class MatchState:
         """Returns a match summary dict when a match ends (or its result
         changes after a reboot / team win), otherwise None."""
         self.ignored = False
-        if self.state == "dead" and now - self.dead_since > self.REBOOT_WINDOW:
+        if self.state == "dead" and now - self.stats["start"] > self.MAX_MATCH:
             self.state = "lobby"
 
         if etype == "match_start":
@@ -127,6 +129,12 @@ class MatchState:
                 return None
             self._start(now)
             return None
+
+        if self.state == "lobby" and etype == "victory" and self.stats \
+                and now - self.stats["start"] < self.MAX_MATCH and not self.stats.get("won"):
+            self.stats["won"] = True
+            self._log("victory", now)
+            return self._summary("win", now)  # late victory for the last match
 
         if self.state == "lobby":
             if etype not in ("elim", "knocked"):
@@ -150,6 +158,7 @@ class MatchState:
                 self._log("reboot", now)
             elif etype == "victory":
                 self.state = "lobby"
+                self.stats["won"] = True
                 self._log("victory", now)
                 return self._summary("win", now)  # your squad won after you died
             else:
@@ -169,6 +178,7 @@ class MatchState:
             return self._summary("loss", now)
         if etype in MATCH_END_EVENTS:
             self.state = "lobby"
+            self.stats["won"] = etype == "victory"
             return self._summary("win" if etype == "victory" else "ended", now)
         return None
 
@@ -177,6 +187,7 @@ class MatchState:
 
     def _summary(self, result, now):
         summary = dict(self.stats, timeline=list(self.stats["timeline"]))
+        summary.pop("won", None)
         summary["result"] = result
         summary["duration_s"] = round(now - self.stats["start"], 1)
         return summary

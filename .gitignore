@@ -13,6 +13,7 @@ eink_preview.png
 *.db
 *.sqlite
 recordings/
+pc/logs/
 
 # ESP-IDF / build output
 build/
