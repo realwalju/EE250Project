@@ -382,7 +382,7 @@ def test_eink_render():
 
 
 # ---------- detector ----------
-from detector import ConfirmFilter, KillCounter, KillMerger  # noqa: E402
+from detector import ConfirmFilter, KillCounter, KillMerger, KillCounterTracker  # noqa: E402
 
 
 def test_confirm_filter_counts_each_appearance_once():
@@ -501,6 +501,40 @@ def test_popup_never_swallows_a_later_banner():
 def test_two_real_kills_with_banners_both_count():
     m = KillMerger()
     assert m.add("banner", 1, 0.0) + m.add("banner", 1, 5.5) == 2   # different names
+
+
+def _reads(tracker, values, dt=0.2):
+    return [tracker.update(v, i * dt) for i, v in enumerate(values)]
+
+
+def test_kill_counter_squad_wipe_counts_every_kill():
+    t = KillCounterTracker()
+    out = _reads(t, [0, 0, 0, 1, 1, 1, 5, 5, 5])
+    assert sum(out) == 5 and out[5] == 1 and out[8] == 4
+
+
+def test_kill_counter_needs_steady_reads():
+    t = KillCounterTracker()
+    assert sum(_reads(t, [2, 2, 2, 8, 2, None, 2, 3, None, 3, 3])) == 1   # one garbled 8 ignored
+
+
+def test_kill_counter_new_match_resets():
+    t = KillCounterTracker()
+    assert sum(_reads(t, [3, 3, 3, 0, 0, 0, 1, 1, 1])) == 1
+    assert t.own == 1
+
+
+def test_kill_counter_ignores_spectated_teammate_until_reboot():
+    t = KillCounterTracker()
+    _reads(t, [2, 2, 2])
+    t.died()
+    assert sum(_reads(t, [7, 7, 7, 9, 9, 9])) == 0             # teammate's kills
+    assert sum(_reads(t, [2, 2, 2, 3, 3, 3])) == 1             # my HUD back after a reboot, then a kill
+
+
+def test_kill_counter_started_mid_game_doesnt_send_old_kills():
+    t = KillCounterTracker()
+    assert sum(_reads(t, [4, 4, 4, 4])) == 0
 
 
 def test_one_kill_shown_in_steps_counts_once():
@@ -626,3 +660,33 @@ def test_white_text_prompt_matches_over_any_background(tmp_path):
             >= d.THRESHOLDS["match_start"]
         assert d.detect(_put(_scene(seed), "TO HURL", 560, white, x=1000), templates)["match_start"] \
             < d.THRESHOLDS["match_start"]
+
+
+def _hud_frame(kills, seed=0):
+    """A 1080p frame with the top-right kill counter drawn from the saved templates."""
+    import detector as d
+    rng = np.random.default_rng(seed)
+    img = (rng.random((1080, 1920, 3)) * 90).astype(np.uint8)
+    icon = cv2.imread(os.path.join(d.HUD_DIR, "kill_icon.png"), cv2.IMREAD_GRAYSCALE)
+    strip = cv2.imread(os.path.join(d.HUD_DIR, "digits.png"), cv2.IMREAD_GRAYSCALE)
+    w = strip.shape[1] // 10
+    cv2.rectangle(img, (1686, 31), (1710, 56), (60, 60, 60), -1)   # dark icon plate
+    img[34:34 + icon.shape[0], 1689:1689 + icon.shape[1]] = icon[..., None]
+    x = 1680
+    for ch in reversed(str(kills)):
+        g = strip[:, int(ch) * w:(int(ch) + 1) * w]
+        g = cv2.resize(g, (8, 12), interpolation=cv2.INTER_LINEAR)
+        x -= 9
+        roi = img[38:50, x:x + 8]
+        img[38:50, x:x + 8] = np.maximum(roi, g[..., None])
+    return img
+
+
+def test_reads_the_hud_kill_counter():
+    import detector as d
+    hud = d.load_hud()
+    assert hud is not None
+    for k in (0, 1, 4, 7, 12, 39):
+        assert d.read_kills(_hud_frame(k, seed=k), hud) == k
+    blank = (np.random.default_rng(9).random((1080, 1920, 3)) * 90).astype(np.uint8)
+    assert d.read_kills(blank, hud) is None

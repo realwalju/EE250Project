@@ -42,7 +42,16 @@ the largest 16:9 area that fits, so the HUD size follows min(height, width x 9/1
 the height on a 16:9 screen, the width on a 16:10 laptop. If you crop by hand in
 an editor instead of `--crop`, resize the crop by 1080 / that number first.
 
-## Kill counting
+## Kill counter (hud/)
+
+`hud/kill_icon.png` (the skull in the top-right HUD) and `hud/digits.png`
+(0-9 side by side, 10x14 px each, from the HUD font) let the detector read
+your kill count straight off the HUD. That's the main way kills are counted
+now; the banner/popup templates below are only used when the counter hasn't
+been readable for 20 s (HUD hidden, different layout). Test it with
+`python detector.py --test <screenshot>` - it prints `kill_counter=N`.
+
+## Kill counting (banners, fallback)
 
 Back-to-back kills are counted from what's on screen, so name kill templates by
 what they show:

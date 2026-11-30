@@ -496,6 +496,122 @@ class KillMerger:
         return n - matched
 
 
+# ---------- HUD kill counter ----------
+# The number next to the skull in the top-right HUD is your kill count. It
+# only counts your kills, whatever the mode, so squad wipes (4 kills at once),
+# double/quad elims and assists can't fool it like the banners can.
+HUD_DIR = os.path.join(TEMPLATE_DIR, "hud")   # kill_icon.png + digits.png (0-9 side by side)
+HUD_REF_H = 1080          # HUD coordinates below are for a 1080-tall 16:9 HUD
+HUD_BOX = (420, 140)      # top-right area searched for the kill counter (w, h)
+DIGIT_MIN_SIM = 0.75
+
+
+def load_hud(folder=HUD_DIR):
+    icon = cv2.imread(os.path.join(folder, "kill_icon.png"), cv2.IMREAD_GRAYSCALE)
+    strip = cv2.imread(os.path.join(folder, "digits.png"), cv2.IMREAD_GRAYSCALE)
+    if icon is None or strip is None:
+        return None
+    w = strip.shape[1] // 10
+    digits = []
+    for i in range(10):
+        d = strip[:, i * w:(i + 1) * w].astype(np.float32)
+        d = (d - d.mean()) / (d.std() + 1e-6)
+        digits.append((d / np.linalg.norm(d)).ravel())
+    return {"icon": (icon >= 170).astype(np.float32), "digits": np.stack(digits), "dsize": (w, strip.shape[0])}
+
+def read_kills(frame_bgr, hud):
+    """Number next to the skull in the top-right HUD, or None if it can't be read."""
+    H, W = frame_bgr.shape[:2]
+    s = HUD_REF_H / min(H, W * 9 / 16)
+    bw, bh = int(HUD_BOX[0] / s), int(HUD_BOX[1] / s)
+    box = frame_bgr[0:bh, W - bw:W]
+    if s != 1:
+        box = cv2.resize(box, HUD_BOX, interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(box, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(box, cv2.COLOR_BGR2HSV)
+    white = (hsv[..., 2] >= 170) & (hsv[..., 1] <= 80)   # HUD text is white; bright grass isn't
+    bright = white.astype(np.float32)
+    # On a pale background (sky, snow) the whole area is "white": keep only
+    # thin strokes that are brighter than what's right around them
+    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
+    strokes = white & (tophat >= 18)
+    r = cv2.matchTemplate(bright, hud["icon"], cv2.TM_CCOEFF_NORMED)
+    _, score, _, (ix, iy) = cv2.minMaxLoc(r)
+    if score < 0.6:
+        return None
+    ih = hud["icon"].shape[0]
+    y0, y1, x0 = max(0, iy - 2), iy + ih + 2, max(0, ix - 70)
+    band = gray[y0:y1, x0:ix + 1]
+    n, lab, st, _ = cv2.connectedComponentsWithStats(strokes[y0:y1, x0:ix + 1].astype(np.uint8), 8)
+    comps = sorted((st[i] for i in range(1, n) if 7 <= st[i][3] <= 13 and 2 <= st[i][2] <= 11 and st[i][4] >= 8),
+                   key=lambda c: -c[0])
+    chain, edge = [], band.shape[1]
+    for x, y, w, h, a in comps:            # right to left, starting next to the icon plate
+        if x + w > band.shape[1] - 6:
+            continue                       # bright background showing at the plate's edge, not a digit
+        if edge - (x + w) > (18 if not chain else 7):
+            break
+        chain.append((x, y, w, h)); edge = x
+    if not chain:
+        return None
+    value = ""
+    for x, y, w, h in reversed(chain):
+        g = band[max(0, y - 1):y + h + 1, max(0, x - 1):x + w + 1].astype(np.float32)
+        g = cv2.resize(g, hud["dsize"], interpolation=cv2.INTER_AREA)
+        g = (g - g.mean()) / (g.std() + 1e-6); g = g.ravel() / (np.linalg.norm(g) + 1e-6)
+        sims = hud["digits"] @ g
+        best = int(sims.argmax())
+        if sims[best] < DIGIT_MIN_SIM or np.sort(sims)[-2] > sims[best] - 0.03:
+            return None
+        value += str(best)
+    return int(value)
+
+
+class KillCounterTracker:
+    """Turns kill counter reads into new kills.
+
+    A value only counts once it's read the same `stable` times in a row (a
+    map marker or effect can garble a frame). Up = that many new kills; back
+    to 0 = new match. While you're dead the HUD shows the teammate you
+    spectate, so changes are ignored until it shows your own count again
+    (rebooted). Jumps of more than `max_jump` are ignored as misreads."""
+
+    def __init__(self, stable=3, max_jump=8):
+        self.stable, self.max_jump = stable, max_jump
+        self.own = None          # your confirmed kill count (None = not seen yet)
+        self.dead = False
+        self.last, self.repeats = None, 0
+        self.last_read_time = -1e9
+
+    def died(self):
+        self.dead = True
+
+    def add_external(self, n):
+        """Kills sent another way (banner fallback) - keep the count in step."""
+        if self.own is not None:
+            self.own += n
+
+    def update(self, value, now):
+        if value is None:
+            return 0
+        self.last_read_time = now
+        self.repeats = self.repeats + 1 if value == self.last else 1
+        self.last = value
+        if self.repeats != self.stable:
+            return 0             # not stable yet (or already handled)
+        if self.own is None or value == 0:
+            self.own, self.dead = value, False   # first look, or a new match
+            return 0
+        if self.dead:
+            if value == self.own:
+                self.dead = False  # your own HUD is back: rebooted
+            return 0
+        if self.own < value <= self.own + self.max_jump:
+            new, self.own = value - self.own, value
+            return new
+        return 0
+
+
 # ---------- PC activity (Windows) ----------
 def active_window_title():
     if sys.platform != "win32":
@@ -535,7 +651,7 @@ def make_pool():
     return ThreadPoolExecutor(max_workers=max(1, min(8, (os.cpu_count() or 2) - 1)))
 
 
-def run_test(path, templates):
+def run_test(path, templates, hud=None):
     """Score saved screenshots so thresholds and templates can be tuned offline."""
     files = sorted(glob.glob(os.path.join(path, "*.png"))) if os.path.isdir(path) else [path]
     if not files:
@@ -554,10 +670,12 @@ def run_test(path, templates):
         if "elim" in hits and scores.kills > 1:
             hits[hits.index("elim")] = f"elim x{scores.kills}"
         detail = "  ".join(f"{e}={s:.2f}" for e, s in scores.items())
+        if hud:
+            detail += f"  kill_counter={read_kills(img, hud)}"
         print(f"{os.path.basename(f)}: {detail}   -> {', '.join(hits) or 'nothing'}  ({ms:.0f} ms)")
 
 
-def run_live(args, templates):
+def run_live(args, templates, hud=None):
     import mss
     import paho.mqtt.client as mqtt
 
@@ -575,6 +693,8 @@ def run_live(args, templates):
 
     confirm = ConfirmFilter(frames=CONFIRM_FRAMES, cooldown=COOLDOWNS, end_after=END_AFTER)
     banner_kills, popup_kills, merger = KillCounter(), KillCounter(), KillMerger()
+    counter = KillCounterTracker()
+    COUNTER_FRESH = 20.0  # s: banners only count when the kill counter hasn't been readable this long
     pool = make_pool()
     saver = None
     if args.save_every:
@@ -632,6 +752,11 @@ def run_live(args, templates):
                     n = merger.add("banner", nb, start) + merger.add("popup", np_, start)
                     if (nb or np_) and not n:
                         note(f"elim {'banner' if nb else 'popup'} x{nb or np_} = kill already counted")
+                    if n and start - counter.last_read_time < COUNTER_FRESH:
+                        note(f"banner/popup elim x{n} (kill counter is used instead)")
+                        n = 0
+                    elif n:
+                        counter.add_external(n)
                     if n and spectating:
                         print(f"(teammate's elim x{n} while spectating - not sent)")
                         note(f"elim x{n} NOT SENT (spectating)", frame, "elim_spectating")
@@ -640,6 +765,17 @@ def run_live(args, templates):
                             publish(T_GAME, {"type": "elim"})
                         print(f"EVENT: elim x{n}  (on screen {scores.kills}, score {scores.kill_score:.2f})")
                         note(f"EVENT elim x{n} on_screen={scores.kills} score={scores.kill_score:.2f}", frame, "elim")
+                if hud:
+                    value = read_kills(frame, hud)
+                    before = counter.own
+                    n = counter.update(value, start)
+                    if n:
+                        for _ in range(n):
+                            publish(T_GAME, {"type": "elim"})
+                        print(f"EVENT: elim x{n}  (kill counter {before} -> {counter.own})")
+                        note(f"EVENT elim x{n} kill_counter {before}->{counter.own}", frame, "elim")
+                    elif counter.repeats == counter.stable and value != before:
+                        note(f"kill counter reads {value} (own {counter.own}, dead={counter.dead})")
                 others = {e: s for e, s in scores.items() if e not in ("elim", "spectating")}
                 seen = {e for e, s in others.items() if s >= THRESHOLDS[e]}
                 strong = {e for e in seen if others[e] >= STRONG_SCORE}
@@ -649,6 +785,8 @@ def run_live(args, templates):
                         continue
                     publish(T_GAME, {"type": event})
                     print(f"EVENT: {event}  (score {scores[event]:.2f})")
+                    if event == "eliminated":
+                        counter.died()
                     note(f"EVENT {event} score={scores[event]:.2f}", frame, event)
                 for e, v in scores.items():
                     peak[e] = max(peak.get(e, 0.0), v)
@@ -704,13 +842,15 @@ def main():
         return
 
     templates = load_templates()
+    hud = load_hud()
+    print("kill counter reading: " + ("on" if hud else f"off (no templates in {HUD_DIR})"))
     if not templates:
         print(f"no templates found in {TEMPLATE_DIR} - see templates/README.md")
 
     if args.test:
-        run_test(args.test, templates)
+        run_test(args.test, templates, hud)
     else:
-        run_live(args, templates)
+        run_live(args, templates, hud)
 
 
 if __name__ == "__main__":
