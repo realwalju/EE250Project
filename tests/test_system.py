@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "pi"))
 sys.path.insert(0, os.path.join(ROOT, "pc"))
 
-from hub import Hub, MatchState, TiltDetector, T_BUTTON, T_EFFECT, T_GAME, T_NOTIFY, T_SENSORS  # noqa: E402
+from hub import Hub, MatchState, TiltDetector, T_ACTIVITY, T_BUTTON, T_EFFECT, T_GAME, T_LED_BASE, T_NOTIFY, T_SENSORS  # noqa: E402
 from test_publisher import DEMO_SCRIPT  # noqa: E402
 
 
@@ -113,15 +113,51 @@ def test_reboot_continues_the_same_match():
     saved = _saved_matches(hub)
     assert len(saved) == 1             # same match, summary updated
     assert saved[0]["elims"] == 2 and saved[0]["reboots"] == 1 and saved[0]["duration_s"] == 600
+    assert hub.companion.snapshot()["session"] == {"games": 1, "wins": 0, "elims": 2, "tilts": 0}
 
 
 def test_team_win_after_my_death_counts_as_a_win():
     hub, _ = make_hub()
     _game(hub, "match_start", 0)
+    _game(hub, "elim", 60)
     _game(hub, "eliminated", 300)
     _game(hub, "victory", 900)
     assert [m["result"] for m in _saved_matches(hub)] == ["win"]
     assert hub.match.state == "lobby"
+    assert hub.companion.snapshot()["session"] == {"games": 1, "wins": 1, "elims": 1, "tilts": 0}
+
+
+def test_fast_requeue_after_death_starts_new_match():
+    hub, _ = make_hub()
+    _game(hub, "match_start", 0)
+    _game(hub, "eliminated", 35)
+    _game(hub, "match_start", 90)      # back on the bus < SAME_BUS after a quick loss
+    assert hub.match.in_match and hub.match.match_id == 2
+
+
+def test_non_gaming_activity_and_malformed_payloads():
+    hub, sent = make_hub()
+    _game(hub, "match_start", 0)
+    hub.handle(T_ACTIVITY, {"app": "Code.exe", "gaming": False}, 10)
+    assert hub.match.in_match
+    hub.handle(T_ACTIVITY, {"app": "Code.exe", "gaming": False}, 105)
+    assert hub.match.state == "lobby"
+    assert len(_saved_matches(hub)) == 1
+    # Non-dict JSON and bad sensor types must be ignored safely
+    hub.handle(T_GAME, "invalid", 110)
+    hub.handle(T_SENSORS, {"vib": "bad", "temp_c": 22.0}, 111)
+    assert hub.latest_sensors["temp_c"] == 22.0
+
+
+def test_study_mode_off_updates_companion_and_retained_base():
+    sent, retained = [], []
+    hub = Hub(lambda t, p: sent.append((t, p)), ":memory:",
+              publish_retained=lambda t, p: retained.append((t, p)))
+    hub.handle(T_BUTTON, {"id": "mode"}, 1.0)
+    assert hub.companion.snapshot()["mood"] == "calm"
+    hub.handle(T_BUTTON, {"id": "mode"}, 2.0)
+    assert hub.companion.snapshot()["mood"] == "neutral"
+    assert retained == [(T_LED_BASE, {"base": "study"}), (T_LED_BASE, {"base": "lobby"})]
 
 
 def test_squad_win_long_after_my_death_still_counts():
@@ -371,6 +407,30 @@ def test_web_api():
     assert client.get("/").status_code == 200
 
 
+def test_llm_recap_reads_env_model_and_skips_thinking_block(monkeypatch):
+    from types import SimpleNamespace
+    from companion import Companion
+
+    calls = []
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(content=[
+                SimpleNamespace(type="thinking", thinking="analyzing timeline..."),
+                SimpleNamespace(type="text", text="Solid 2 elims. Watch the third party."),
+            ])
+
+    c = Companion()
+    c._client = SimpleNamespace(messages=FakeMessages())
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_MODEL", "claude-haiku-5-5")
+    text = c._llm_recap(_summary(1))
+    assert text == "Solid 2 elims. Watch the third party."
+    assert calls[0]["model"] == "claude-haiku-5-5"
+    assert calls[0]["thinking"] == {"type": "disabled"}
+
+
 def test_eink_render():
     pytest.importorskip("PIL")
     from eink import render, MOODS
@@ -379,6 +439,10 @@ def test_eink_render():
     for mood in MOODS:
         img = render({"mood": mood, "message": "test", "session": {}, "sensors": {"temp_c": 22.5}}, (800, 480))
         assert img.size == (800, 480)
+    for bad_temp in (True, float("nan")):
+        img = render({"mood": "neutral", "message": "ok", "session": {},
+                      "sensors": {"temp_c": bad_temp}, "match_state": "dead"}, (600, 448))
+        assert img.size == (600, 448)
 
 
 # ---------- detector ----------
@@ -530,6 +594,16 @@ def test_kill_counter_ignores_spectated_teammate_until_reboot():
     t.died()
     assert sum(_reads(t, [7, 7, 7, 9, 9, 9])) == 0             # teammate's kills
     assert sum(_reads(t, [2, 2, 2, 3, 3, 3])) == 1             # my HUD back after a reboot, then a kill
+
+
+def test_kill_counter_zero_kill_teammate_does_not_clear_dead():
+    t = KillCounterTracker()
+    _reads(t, [2, 2, 2])
+    t.died()
+    assert sum(_reads(t, [0, 0, 0, 1, 1, 1])) == 0
+    assert t.dead and t.own == 2
+    t.reset(own=0)
+    assert not t.dead and sum(_reads(t, [1, 1, 1])) == 1
 
 
 def test_kill_counter_started_mid_game_doesnt_send_old_kills():

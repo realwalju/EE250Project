@@ -1,6 +1,6 @@
 paho-mqtt>=2.0
 flask
-pillow
+pillow>=10.1
 anthropic
 # E-ink drivers (Pi only, need SPI enabled) - install the one for your display:
 #   Waveshare: see README (installed from Waveshare's GitHub repo), plus:

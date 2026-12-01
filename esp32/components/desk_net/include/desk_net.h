@@ -25,5 +25,8 @@ bool desk_net_connected(void);  // true while connected to the MQTT broker
 // QoS 0 publish; silently skipped while disconnected. Returns true if sent.
 bool desk_net_publish(const char *topic, const char *payload);
 
+// Publish with explicit QoS (0 or 1) and retain flag; skipped while disconnected.
+bool desk_net_publish_ex(const char *topic, const char *payload, int qos, bool retain);
+
 // True if a received topic equals the given null-terminated string.
 bool desk_net_topic_is(const char *topic, int topic_len, const char *expected);

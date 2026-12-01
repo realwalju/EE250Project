@@ -10,7 +10,7 @@ A desk system that reacts to your Fortnite games in real time and keeps track of
 
 | Node | Hardware | Role |
 |---|---|---|
-| Gaming PC | Windows PC | Captures the game screen, detects events with OpenCV, tracks PC activity (focused app, input rate) |
+| Gaming PC | Windows PC | Captures the game screen, detects events with OpenCV, tracks PC activity (focused app/process, idle time) |
 | Raspberry Pi 5 | Pi 5 + e-ink display | MQTT broker (Mosquitto), match state tracking, mood logic, SQLite database, Flask dashboard, LLM API calls, e-ink output |
 | Desk sensor board | ESP32-S3 on our custom PCB | Push button, status LED, temperature sensor, vibration switch |
 | Mood light | ESP32-S3 (built-in RGB LED) | Live lighting effects for game events |
@@ -36,7 +36,7 @@ In one line: PC sees, Pi decides, ESP32s show and take input, e-ink and dashboar
 | LED | GPIO 8 (PWM) | System status and notifications |
 
 ## Data processing
-- **Computer vision on the PC:** crops screen regions (health bar, elimination feed, center banner) and uses color thresholds, template matching and OCR to recognize events. An event only counts if it appears in several consecutive frames, which filters out false triggers.
+- **Computer vision on the PC:** crops screen regions (health bar, elimination feed, center banner, top-right kill counter) and uses color thresholds, template matching, and HUD digit matching to recognize events. An event only counts if it appears in multiple consecutive frames (or exceeds a high-confidence threshold), which filters out false triggers.
 - **Combining several signals:** tilt detection combines game events (knocked or eliminated) with bursts of desk vibration counted over a short time window. The companion's mood combines live game events, time of day, button presses and recent match results.
 - **Sensor signal processing:** converts the thermistor reading to temperature with the Beta equation, smooths the ADC readings, and counts vibration pulses over a time window.
 - **Match state tracking on the Pi:** lobby -> in match -> match ended.
@@ -48,8 +48,8 @@ In one line: PC sees, Pi decides, ESP32s show and take input, e-ink and dashboar
 |---|---|---|
 | Mood light (RGB LED) | Under 1 second | White pulse = elimination, red flash = knocked, gold = Victory Royale, orange flicker = tilt, camera flash + cyan = clip saved, blue = study mode |
 | PCB status LED | Instant | Breathing = connected, fast blink = disconnected, double blink = new message, flash = button received |
-| E-ink display | ~20 s during a match, instantly for recaps | Companion face (13 expressions: hype on elims, shocked when knocked, crown on a win...), LLM recap, session stats, nudges |
-| Web dashboard | Real time | Event timeline, match history, sensor graphs |
+| E-ink display | ~20 s during a match, instantly for recaps | Companion face (12 expressions: hype on elims, shocked when knocked, happy on a win...), LLM recap, session stats, nudges |
+| Web dashboard | Real time | Event timeline, match history, live room sensor readings and node status |
 
 ## Key design choices
 - **Vision runs on the PC, not the Pi.** Only small event messages cross Wi-Fi, not video.

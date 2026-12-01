@@ -12,9 +12,11 @@
 // reviewed and tested by the team.
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "cJSON.h"
 #include "desk_net.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -35,18 +37,22 @@
 
 #define CLIENT_ID "desk-mood-light"
 #define T_EFFECT  "desk/leds/effect"
+#define T_BASE    "desk/leds/base"
 
 static const char *TAG = "mood_light";
 
 typedef enum { BASE_LOBBY, BASE_MATCH, BASE_STUDY, BASE_OFF } base_mode_t;
 typedef enum { FX_NONE, FX_ELIM, FX_KNOCKED, FX_ELIMINATED, FX_VICTORY, FX_TILT, FX_CLIP, FX_PING } effect_t;
 
-// Written by the MQTT task, read by the render task
-static volatile base_mode_t s_base = BASE_LOBBY;
-static volatile effect_t s_effect = FX_NONE;
-static volatile int64_t s_effect_start_ms;
+// Shared between MQTT task and render task under s_state_mux
+static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
+static base_mode_t s_base = BASE_LOBBY;
+static effect_t s_effect = FX_NONE;
+static int64_t s_effect_start_ms;
+static uint32_t s_effect_seq;
 
 static led_strip_handle_t s_strip;
+static int s_last_r = -1, s_last_g = -1, s_last_b = -1;
 
 // ---------- Helpers ----------
 static float clamp01(float v)
@@ -56,17 +62,24 @@ static float clamp01(float v)
 
 static void set_rgb(float r, float g, float b)  // each 0..1
 {
-    led_strip_set_pixel(s_strip, 0,
-                        (uint32_t)(clamp01(r) * 255 * BRIGHTNESS),
-                        (uint32_t)(clamp01(g) * 255 * BRIGHTNESS),
-                        (uint32_t)(clamp01(b) * 255 * BRIGHTNESS));
+    uint32_t r8 = (uint32_t)(clamp01(r) * 255 * BRIGHTNESS);
+    uint32_t g8 = (uint32_t)(clamp01(g) * 255 * BRIGHTNESS);
+    uint32_t b8 = (uint32_t)(clamp01(b) * 255 * BRIGHTNESS);
+    if ((int)r8 == s_last_r && (int)g8 == s_last_g && (int)b8 == s_last_b) {
+        return;
+    }
+    s_last_r = (int)r8;
+    s_last_g = (int)g8;
+    s_last_b = (int)b8;
+    led_strip_set_pixel(s_strip, 0, r8, g8, b8);
     led_strip_refresh(s_strip);
 }
 
 // Smooth 0..1..0 wave with the given period
 static float breathe(int64_t now_ms, int period_ms)
 {
-    float phase = (now_ms % period_ms) / (float)period_ms;
+    int64_t wrapped = (now_ms >= 0) ? (now_ms % period_ms) : 0;
+    float phase = wrapped / (float)period_ms;
     return (1.0f - cosf(phase * 2.0f * (float)M_PI)) / 2.0f;
 }
 
@@ -76,59 +89,89 @@ static int64_t now_ms(void)
 }
 
 // ---------- Commands ----------
-static void apply_command(const char *name)
+static void apply_command(const char *name, bool base_only)
 {
     int64_t t = now_ms();
-    if      (!strcmp(name, "lobby"))      s_base = BASE_LOBBY;
-    else if (!strcmp(name, "match"))      s_base = BASE_MATCH;
-    else if (!strcmp(name, "study"))      s_base = BASE_STUDY;
-    else if (!strcmp(name, "off"))        s_base = BASE_OFF;
-    else if (!strcmp(name, "elim"))       { s_effect_start_ms = t; s_effect = FX_ELIM; }
-    else if (!strcmp(name, "knocked"))    { s_effect_start_ms = t; s_effect = FX_KNOCKED; }
-    else if (!strcmp(name, "eliminated")) { s_effect_start_ms = t; s_effect = FX_ELIMINATED; }
-    else if (!strcmp(name, "victory"))    { s_effect_start_ms = t; s_effect = FX_VICTORY; }
-    else if (!strcmp(name, "tilt"))       { s_effect_start_ms = t; s_effect = FX_TILT; }
-    else if (!strcmp(name, "clip"))       { s_effect_start_ms = t; s_effect = FX_CLIP; }
-    else if (!strcmp(name, "ping"))       { s_effect_start_ms = t; s_effect = FX_PING; }
-    else ESP_LOGW(TAG, "unknown effect: %s", name);
-}
+    base_mode_t new_base = BASE_LOBBY;
+    bool is_base = true;
+    if      (!strcmp(name, "lobby")) new_base = BASE_LOBBY;
+    else if (!strcmp(name, "match")) new_base = BASE_MATCH;
+    else if (!strcmp(name, "study")) new_base = BASE_STUDY;
+    else if (!strcmp(name, "off"))   new_base = BASE_OFF;
+    else is_base = false;
 
-// Pulls the value out of {"effect":"victory"}
-static void on_message(const char *topic, int topic_len, const char *data, int data_len)
-{
-    if (!desk_net_topic_is(topic, topic_len, T_EFFECT)) {
+    if (is_base) {
+        portENTER_CRITICAL(&s_state_mux);
+        s_base = new_base;
+        portEXIT_CRITICAL(&s_state_mux);
         return;
     }
-    char buf[96];
+    if (base_only) {
+        ESP_LOGW(TAG, "ignoring non-base command on base topic: %s", name);
+        return;
+    }
+
+    effect_t fx = FX_NONE;
+    if      (!strcmp(name, "elim"))       fx = FX_ELIM;
+    else if (!strcmp(name, "knocked"))    fx = FX_KNOCKED;
+    else if (!strcmp(name, "eliminated")) fx = FX_ELIMINATED;
+    else if (!strcmp(name, "victory"))    fx = FX_VICTORY;
+    else if (!strcmp(name, "tilt"))       fx = FX_TILT;
+    else if (!strcmp(name, "clip"))       fx = FX_CLIP;
+    else if (!strcmp(name, "ping"))       fx = FX_PING;
+    else {
+        ESP_LOGW(TAG, "unknown effect: %s", name);
+        return;
+    }
+
+    portENTER_CRITICAL(&s_state_mux);
+    s_effect_start_ms = t;
+    s_effect = fx;
+    s_effect_seq++;
+    portEXIT_CRITICAL(&s_state_mux);
+}
+
+// Parses {"effect":"victory"} or {"base":"match"}
+static void on_message(const char *topic, int topic_len, const char *data, int data_len)
+{
+    bool is_effect = desk_net_topic_is(topic, topic_len, T_EFFECT);
+    bool is_base = desk_net_topic_is(topic, topic_len, T_BASE);
+    if (!is_effect && !is_base) {
+        return;
+    }
+    char buf[192];
     int n = data_len < (int)sizeof(buf) - 1 ? data_len : (int)sizeof(buf) - 1;
     memcpy(buf, data, n);
     buf[n] = '\0';
 
-    const char *key = strstr(buf, "\"effect\"");
-    const char *colon = key ? strchr(key, ':') : NULL;
-    const char *start = colon ? strchr(colon, '"') : NULL;
-    const char *end = start ? strchr(start + 1, '"') : NULL;
-    if (!end) {
-        ESP_LOGW(TAG, "bad payload: %s", buf);
+    cJSON *root = cJSON_Parse(buf);
+    if (!root) {
+        ESP_LOGW(TAG, "bad JSON payload: %s", buf);
         return;
     }
-    char name[24];
-    int len = end - start - 1;
-    if (len >= (int)sizeof(name)) {
-        len = sizeof(name) - 1;
+    cJSON *item = is_base ? cJSON_GetObjectItemCaseSensitive(root, "base") : NULL;
+    if (!cJSON_IsString(item)) {
+        item = cJSON_GetObjectItemCaseSensitive(root, "effect");
     }
-    memcpy(name, start + 1, len);
-    name[len] = '\0';
-    ESP_LOGI(TAG, "effect: %s", name);
-    apply_command(name);
+    if (!cJSON_IsString(item) || !item->valuestring) {
+        ESP_LOGW(TAG, "missing effect string: %s", buf);
+        cJSON_Delete(root);
+        return;
+    }
+    ESP_LOGI(TAG, "%s: %s", is_base ? "base" : "effect", item->valuestring);
+    apply_command(item->valuestring, is_base);
+    cJSON_Delete(root);
 }
 
 // ---------- Rendering ----------
 // Returns true while a one-shot effect is still playing
-static bool render_one_shot(int64_t now)
+static bool render_one_shot(int64_t now, effect_t effect, int64_t start_ms)
 {
-    int64_t t = now - s_effect_start_ms;
-    switch (s_effect) {
+    int64_t t = now - start_ms;
+    if (t < 0) {
+        t = 0;
+    }
+    switch (effect) {
     case FX_ELIM: {  // quick white pulse
         if (t > 400) return false;
         float b = sinf((float)M_PI * t / 400.0f);
@@ -145,7 +188,7 @@ static bool render_one_shot(int64_t now)
         return true;
     case FX_VICTORY: {  // gold glow pulsing for 5 s
         if (t > 5000) return false;
-        float b = 0.4f + 0.6f * breathe(now, 1000);
+        float b = 0.4f + 0.6f * breathe(t, 1000);
         set_rgb(1.0f * b, 0.65f * b, 0.0f);
         return true;
     }
@@ -177,9 +220,9 @@ static bool render_one_shot(int64_t now)
     }
 }
 
-static void render_base(int64_t now)
+static void render_base(int64_t now, base_mode_t base)
 {
-    switch (s_base) {
+    switch (base) {
     case BASE_LOBBY: {  // slow purple breathing
         float b = 0.1f + 0.5f * breathe(now, 4000);
         set_rgb(0.6f * b, 0.0f, 1.0f * b);
@@ -199,11 +242,26 @@ static void render_task(void *arg)
             float b = ((now / 500) % 2) ? 0.15f : 0.0f;
             set_rgb(b, b, b);
         } else {
-            if (s_effect != FX_NONE && !render_one_shot(now)) {
-                s_effect = FX_NONE;
+            portENTER_CRITICAL(&s_state_mux);
+            base_mode_t base = s_base;
+            effect_t effect = s_effect;
+            int64_t start_ms = s_effect_start_ms;
+            uint32_t seq = s_effect_seq;
+            portEXIT_CRITICAL(&s_state_mux);
+
+            if (effect != FX_NONE) {
+                if (!render_one_shot(now, effect, start_ms)) {
+                    portENTER_CRITICAL(&s_state_mux);
+                    if (s_effect_seq == seq) {
+                        s_effect = FX_NONE;
+                    }
+                    effect = s_effect;
+                    base = s_base;
+                    portEXIT_CRITICAL(&s_state_mux);
+                }
             }
-            if (s_effect == FX_NONE) {
-                render_base(now);
+            if (effect == FX_NONE) {
+                render_base(now, base);
             }
         }
         vTaskDelay(pdMS_TO_TICKS(20));  // ~50 fps
@@ -230,6 +288,6 @@ void app_main(void)
 
     xTaskCreate(render_task, "render", 3072, NULL, 5, NULL);
 
-    static const char *const topics[] = {T_EFFECT};
-    desk_net_start(WIFI_SSID, WIFI_PASS, MQTT_HOST, MQTT_PORT, CLIENT_ID, topics, 1, on_message);
+    static const char *const topics[] = {T_EFFECT, T_BASE};
+    desk_net_start(WIFI_SSID, WIFI_PASS, MQTT_HOST, MQTT_PORT, CLIENT_ID, topics, 2, on_message);
 }

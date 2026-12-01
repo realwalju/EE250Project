@@ -12,9 +12,11 @@
 // reviewed and tested by the team.
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "cJSON.h"
 #include "desk_net.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
@@ -62,10 +64,11 @@
 
 static const char *TAG = "sensor_board";
 
-// LED state, shared between tasks
-static volatile int64_t s_flash_until_us;
-static volatile bool s_notify_pending;
-static volatile int64_t s_notify_start_us;
+// LED state, shared between MQTT, button, and LED tasks under s_led_mux
+static portMUX_TYPE s_led_mux = portMUX_INITIALIZER_UNLOCKED;
+static int64_t s_flash_until_us;
+static bool s_notify_pending;
+static int64_t s_notify_start_us;
 
 // Vibration pulses are counted in an interrupt and read once per period
 static volatile uint32_t s_vib_pulses;
@@ -109,23 +112,57 @@ static void on_message(const char *topic, int topic_len, const char *data, int d
     if (!desk_net_topic_is(topic, topic_len, T_NOTIFY)) {
         return;
     }
-    // {"msg":1} -> new companion message waiting, {"msg":0} -> cleared
-    char buf[64];
+    // {"msg": 1} -> new companion message waiting, {"msg": 0} -> cleared
+    char buf[96];
     int n = data_len < (int)sizeof(buf) - 1 ? data_len : (int)sizeof(buf) - 1;
     memcpy(buf, data, n);
     buf[n] = '\0';
-    s_notify_pending = strstr(buf, "\"msg\":1") != NULL;
-    s_notify_start_us = esp_timer_get_time();
+
+    cJSON *root = cJSON_Parse(buf);
+    if (!root) {
+        ESP_LOGW(TAG, "bad JSON on notify: %s", buf);
+        return;
+    }
+    cJSON *msg = cJSON_GetObjectItemCaseSensitive(root, "msg");
+    bool valid = false;
+    bool pending = false;
+    if (cJSON_IsBool(msg)) {
+        valid = true;
+        pending = cJSON_IsTrue(msg);
+    } else if (cJSON_IsNumber(msg)) {
+        valid = true;
+        pending = msg->valuedouble != 0.0;
+    }
+    cJSON_Delete(root);
+    if (!valid) {
+        ESP_LOGW(TAG, "missing/invalid msg field: %s", buf);
+        return;
+    }
+
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_led_mux);
+    s_notify_pending = pending;
+    s_notify_start_us = now;
+    portEXIT_CRITICAL(&s_led_mux);
 }
 
 // ---------- Button ----------
-static void publish_button(const char *id, const char *press)
+static bool publish_button(const char *id, const char *press)
 {
-    s_flash_until_us = esp_timer_get_time() + 120000;  // local feedback even if offline
+    int64_t until = esp_timer_get_time() + 120000;  // local feedback even if offline
+    portENTER_CRITICAL(&s_led_mux);
+    s_flash_until_us = until;
+    portEXIT_CRITICAL(&s_led_mux);
+
     char msg[64];
     snprintf(msg, sizeof(msg), "{\"id\":\"%s\",\"press\":\"%s\"}", id, press);
-    desk_net_publish(T_BUTTON, msg);
-    ESP_LOGI(TAG, "button: %s", msg);
+    bool sent = desk_net_publish_ex(T_BUTTON, msg, 1, false);
+    if (sent) {
+        ESP_LOGI(TAG, "button: %s", msg);
+    } else {
+        ESP_LOGW(TAG, "button %s dropped (offline)", msg);
+    }
+    return sent;
 }
 
 // Polls the button every 10 ms: debounces it, then tells short, double and
@@ -165,8 +202,11 @@ static void button_task(void *arg)
             if (clicks == 1) {
                 publish_button("clip", "short");
             } else {
-                s_notify_pending = false;
-                publish_button("interact", "double");
+                if (publish_button("interact", "double")) {
+                    portENTER_CRITICAL(&s_led_mux);
+                    s_notify_pending = false;
+                    portEXIT_CRITICAL(&s_led_mux);
+                }
             }
             clicks = 0;
         }
@@ -182,11 +222,18 @@ static void led_task(void *arg)
     while (true) {
         int64_t now = esp_timer_get_time();
         int64_t ms = now / 1000;
+        portENTER_CRITICAL(&s_led_mux);
+        int64_t flash_until = s_flash_until_us;
+        bool notify_pending = s_notify_pending;
+        int64_t notify_start = s_notify_start_us;
+        portEXIT_CRITICAL(&s_led_mux);
+
         int duty;
-        if (now < s_flash_until_us) {
+        if (now < flash_until) {
             duty = 255;
-        } else if (s_notify_pending) {
-            int64_t t = ((now - s_notify_start_us) / 1000) % 2000;
+        } else if (notify_pending) {
+            int64_t dt_ms = (now - notify_start) / 1000;
+            int64_t t = (dt_ms >= 0) ? (dt_ms % 2000) : 0;
             duty = (t < 120 || (t >= 240 && t < 360)) ? 255 : 0;
         } else if (!desk_net_connected()) {
             duty = ((ms / 150) % 2) ? 255 : 0;
@@ -212,6 +259,21 @@ static int read_mv(adc_channel_t ch)
         return mv;
     }
     return raw * 3300 / 4095;  // uncalibrated estimate
+}
+
+// Average multiple samples to suppress Wi-Fi TX noise on the ADC.
+static int read_mv_avg(adc_channel_t ch, int samples)
+{
+    int64_t sum = 0;
+    int good = 0;
+    for (int i = 0; i < samples; i++) {
+        int mv = read_mv(ch);
+        if (mv >= 0) {
+            sum += mv;
+            good++;
+        }
+    }
+    return good > 0 ? (int)(sum / good) : -1;
 }
 
 static float smooth(float avg, float sample)
@@ -303,8 +365,11 @@ void app_main(void)
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(SENSOR_PERIOD_MS));
 
-        temp_avg = smooth(temp_avg, (float)read_mv(s_ch_temp));
-        float temp_c = thermistor_c(temp_avg);
+        int mv = read_mv_avg(s_ch_temp, 16);
+        if (mv >= 0) {
+            temp_avg = smooth(temp_avg, (float)mv);
+        }
+        float temp_c = (temp_avg >= 0) ? thermistor_c(temp_avg) : NAN;
         uint32_t vib = take_vib_pulses();
 
         char temp_str[12];

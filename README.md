@@ -43,11 +43,13 @@ docs/
 | Topic | From -> to | Example payload |
 |---|---|---|
 | `desk/game/event` | PC -> Pi | `{"type":"elim"}` (`match_start`, `elim`, `knocked`, `eliminated`, `victory`, `match_end`) |
-| `desk/pc/activity` | PC -> Pi | `{"app":"FortniteClient","input_rate":42}` |
-| `desk/leds/effect` | Pi -> mood light | `{"effect":"victory"}` |
+| `desk/pc/activity` | PC -> Pi | `{"app":"FortniteClient-Win64-Shipping.exe","gaming":true,"idle_s":0.4}` |
+| `desk/leds/effect` | Pi -> mood light | `{"effect":"victory"}` (one-shot + live commands) |
+| `desk/leds/base` | Pi -> mood light | `{"base":"match"}` (retained base mode for reconnect sync) |
 | `desk/input/button` | Sensor board -> Pi | `{"id":"clip","press":"short"}` |
 | `desk/sensors` | Sensor board -> Pi | `{"temp_c":23.4,"vib":2}` |
 | `desk/notify` | Pi -> sensor board | `{"msg":1}` (LED double-blinks) |
+| `desk/status/<id>` | ESP32s -> Pi | `{"online":true}` (birth + LWT) |
 
 ## Setup
 

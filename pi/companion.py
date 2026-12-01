@@ -17,7 +17,8 @@ import threading
 import time
 from datetime import datetime
 
-MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
+DEFAULT_MODEL = "claude-haiku-5-5"
+MODEL = os.environ.get("ANTHROPIC_MODEL", DEFAULT_MODEL)
 
 PERSONALITY = (
     "You are a small, sarcastic but supportive desk companion who lives on an "
@@ -40,6 +41,7 @@ REACTIONS = {
     "clip": ["Clipped! That's going in the montage.", "Saved. The internet will see this.",
              "Clip it. Frame it. Post it."],
     "study": ["Study mode. I'll be quiet. Mostly.", "Books out. Fortnite can wait."],
+    "lobby": ["Back in the lobby. Ready when you are.", "Break's over. Dropping in?"],
     "late": ["It's {time}. Your bed misses you.", "{time} already? One more game turns into five."],
     "interact": ["You rang? Your emotional support robot is here.",
                  "Boop received. Carry on, legend."],
@@ -49,8 +51,8 @@ REACTIONS = {
 MOODS = {
     "start": ["focused"], "elim": ["excited"], "multi": ["excited"],
     "knocked": ["surprised"], "tilt": ["worried", "annoyed"], "win": ["happy"],
-    "loss": ["smug", "sad"], "clip": ["excited"], "study": ["calm"], "late": ["sleepy"],
-    "interact": ["playful"],
+    "loss": ["smug", "sad"], "clip": ["excited"], "study": ["calm"], "lobby": ["neutral"],
+    "late": ["sleepy"], "interact": ["playful"],
 }
 
 # In-match reactions are "soft": the e-ink shows them on its next allowed
@@ -85,6 +87,7 @@ class Companion:
         self._last_late = None
         self._revision = 0
         self._latest_match_id = None
+        self._match_records = {}  # match_id -> (elims, won) so reboots/wins don't double-count
 
     # ---------- state ----------
     def snapshot(self):
@@ -109,15 +112,20 @@ class Companion:
                 self.session["tilts"] += 1
         return self._say(mood, random.choice(REACTIONS[kind]).format(**fmt), urgent=kind not in SOFT)
 
+    def reset_match(self):
+        with self._lock:
+            self._last_elim = None
+
     def on_game_event(self, etype, now=None):
         """Live reactions during a match (match end is handled by on_match_end)."""
-        now = time.time() if now is None else now
+        now = time.monotonic() if now is None else now
         if etype == "match_start":
-            self._last_elim = None
+            self.reset_match()
             self.react("start")
         elif etype == "elim":
-            multi = self._last_elim is not None and now - self._last_elim < MULTI_WINDOW
-            self._last_elim = now
+            with self._lock:
+                multi = self._last_elim is not None and now - self._last_elim < MULTI_WINDOW
+                self._last_elim = now
             self.react("multi" if multi else "elim")
         elif etype == "knocked":
             self.react("knocked")
@@ -126,23 +134,37 @@ class Companion:
         """After midnight -> sleepy nudge, at most once every 30 min. Returns True if it reacted."""
         now = now or datetime.now()
         ts = now.timestamp()
-        if not 0 <= now.hour < 5 or self.mood == "sleepy":
-            return False
-        if self._last_late is not None and ts - self._last_late < 1800:
-            return False
-        self._last_late = ts
+        with self._lock:
+            if not 0 <= now.hour < 5 or self.mood == "sleepy":
+                return False
+            if self._last_late is not None and ts - self._last_late < 1800:
+                return False
+            self._last_late = ts
         self.react("late", time=now.strftime("%I:%M %p").lstrip("0"))
         return True
 
     # ---------- post-match ----------
     def on_match_end(self, summary):
+        mid = summary["match_id"]
+        elims = summary.get("elims", 0)
+        won = summary["result"] == "win"
         with self._lock:
-            self._latest_match_id = summary["match_id"]
-            self.session["games"] += 1
-            self.session["elims"] += summary["elims"]
-            if summary["result"] == "win":
-                self.session["wins"] += 1
-        revision = self.react("win" if summary["result"] == "win" else "loss")
+            self._latest_match_id = mid
+            prev = self._match_records.get(mid)
+            if prev is None:
+                self.session["games"] += 1
+                self.session["elims"] += elims
+                if won:
+                    self.session["wins"] += 1
+            else:
+                prev_elims, prev_won = prev
+                self.session["elims"] += elims - prev_elims
+                if won and not prev_won:
+                    self.session["wins"] += 1
+                elif prev_won and not won:
+                    self.session["wins"] -= 1
+            self._match_records[mid] = (elims, won)
+        revision = self.react("win" if won else "loss")
         threading.Thread(target=self._recap, args=(summary, revision), daemon=True).start()
 
     def _recap(self, summary, revision):
@@ -164,30 +186,57 @@ class Companion:
         verdict = "Won it." if s["result"] == "win" else "Didn't make it."
         return f"{verdict} {s['elims']} elims, knocked {s['knocks']}x in {minutes:.1f} min."
 
+    @staticmethod
+    def _extract_text(resp):
+        for block in getattr(resp, "content", ()):
+            if getattr(block, "type", None) == "text" and getattr(block, "text", None):
+                return block.text.strip()
+        return None
+
+    def _get_client(self):
+        with self._lock:
+            if self._client is None:
+                import anthropic
+                self._client = anthropic.Anthropic(timeout=20.0)
+            return self._client
+
     def _llm_recap(self, s):
         if not os.environ.get("ANTHROPIC_API_KEY"):
             return None
         try:
-            if self._client is None:
-                import anthropic
-                self._client = anthropic.Anthropic(timeout=20.0)
+            client = self._get_client()
+            model = os.environ.get("ANTHROPIC_MODEL") or MODEL
             with self._lock:
                 session = dict(self.session)
             timeline = ", ".join(f"{e['t']:.0f}s {e['type']}" for e in s["timeline"])
+            reboots = s.get("reboots", 0)
             prompt = (
                 f"Match result: {s['result']}. Eliminations: {s['elims']}. "
-                f"Times knocked: {s['knocks']}. Duration: {s['duration_s']:.0f}s.\n"
+                f"Times knocked: {s['knocks']}. Reboots: {reboots}. Duration: {s['duration_s']:.0f}s.\n"
                 f"Timeline: {timeline}\n"
                 f"Session so far: {session['games']} games, {session['wins']} wins, "
                 f"{session['tilts']} tilts.\n\n"
                 "Write a recap for the e-ink screen: at most 2 short sentences, under "
                 "140 characters total, with one concrete tip based on the timeline."
             )
-            resp = self._client.messages.create(
-                model=MODEL, max_tokens=120, system=PERSONALITY,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            return resp.content[0].text.strip()
+            kwargs = {
+                "model": model,
+                "max_tokens": 160,
+                "system": PERSONALITY,
+                "thinking": {"type": "disabled"},
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            try:
+                resp = client.messages.create(**kwargs)
+            except Exception as err:
+                # Fallback if ANTHROPIC_MODEL overrides to a model that rejects thinking={"type":"disabled"}
+                if "thinking" in str(err).lower():
+                    kwargs.pop("thinking", None)
+                    kwargs["max_tokens"] = 320
+                    resp = client.messages.create(**kwargs)
+                else:
+                    raise
+            return self._extract_text(resp)
         except Exception as e:  # network down, bad key, etc. -> template instead
             print(f"LLM recap failed: {e}")
             return None

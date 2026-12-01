@@ -82,9 +82,12 @@ KILL_BANNER = (0.30, 0.62, 0.40, 0.25)  # "ELIMINATION!" / "DOUBLE ELIM!", botto
 TEMPLATE_REGIONS = [
     ("elim/*enemy_eliminated*", KILL_POPUP),
     ("elim/*elimination_banner*", KILL_BANNER),
+    ("elim/*eliminated_center*", (0.25, 0.55, 0.50, 0.35)),
     ("elim/*double_elim*", KILL_BANNER),
     ("elim/*triple_elim*", KILL_BANNER),
     ("elim/*quad_elim*", KILL_BANNER),
+    ("eliminated/*eliminated_by_top*", (0.25, 0.0, 0.50, 0.25)),
+    ("eliminated/*you_placed*", (0.25, 0.30, 0.50, 0.45)),
     ("victory/*victory_badge*", (0.30, 0.0, 0.40, 0.30)),  # "#1 VICTORY ROYALE" badge, top centre
     ("match_start/*", (0.42, 0.42, 0.36, 0.26)),  # "Space TO JUMP" on the bus, right of the crosshair
 ]
@@ -140,9 +143,10 @@ COOLDOWNS["knocked"] = 15.0
 # frames mustn't make one knock count as several.
 END_AFTER = {"knocked": 8.0}
 
-# These screens stay up for seconds, so they're only checked every
-# SLOW_EVERY frames - their big search areas are the most expensive part.
-SLOW_EVENTS = {"eliminated", "victory", "spectating"}
+# Victory stays up for seconds, so it's only checked every SLOW_EVERY frames.
+# Eliminated and spectating run every frame so the HUD kill counter pauses
+# immediately when you die instead of reading your killer's/teammate's HUD.
+SLOW_EVENTS = {"victory"}
 SLOW_EVERY = 3
 
 # Resolution independence: Fortnite sizes its HUD to the largest 16:9 area
@@ -193,7 +197,12 @@ def save_template(frame_path, box, event, name, folder=None):
     frame = cv2.imread(frame_path)
     if frame is None:
         raise SystemExit(f"can't read {frame_path}")
+    h, w = frame.shape[:2]
     x0, y0, x1, y1 = box
+    x0, x1 = max(0, x0), min(w, x1)
+    y0, y1 = max(0, y0), min(h, y1)
+    if x1 <= x0 or y1 <= y0:
+        raise SystemExit(f"invalid crop box {box} for {w}x{h} image")
     crop = frame[y0:y1, x0:x1]
     scale = TEMPLATE_HEIGHT / hud_height(frame.shape)
     if scale != 1.0:
@@ -521,12 +530,22 @@ def load_hud(folder=HUD_DIR):
 
 def read_kills(frame_bgr, hud):
     """Number next to the skull in the top-right HUD, or None if it can't be read."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return None
     H, W = frame_bgr.shape[:2]
-    s = HUD_REF_H / min(H, W * 9 / 16)
+    hud_h = min(H, W * 9 / 16)
+    if hud_h <= 0:
+        return None
+    s = HUD_REF_H / hud_h
     bw, bh = int(HUD_BOX[0] / s), int(HUD_BOX[1] / s)
-    box = frame_bgr[0:bh, W - bw:W]
+    if bw <= 0 or bh <= 0:
+        return None
+    box = frame_bgr[0:bh, max(0, W - bw):W]
+    if box.size == 0:
+        return None
     if s != 1:
-        box = cv2.resize(box, HUD_BOX, interpolation=cv2.INTER_AREA)
+        interp = cv2.INTER_LINEAR if s > 1 else cv2.INTER_AREA
+        box = cv2.resize(box, HUD_BOX, interpolation=interp)
     gray = cv2.cvtColor(box, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(box, cv2.COLOR_BGR2HSV)
     white = (hsv[..., 2] >= 170) & (hsv[..., 1] <= 80)   # HUD text is white; bright grass isn't
@@ -541,7 +560,11 @@ def read_kills(frame_bgr, hud):
         return None
     ih = hud["icon"].shape[0]
     y0, y1, x0 = max(0, iy - 2), iy + ih + 2, max(0, ix - 70)
+    if x0 > ix:
+        return None
     band = gray[y0:y1, x0:ix + 1]
+    if band.size == 0:
+        return None
     n, lab, st, _ = cv2.connectedComponentsWithStats(strokes[y0:y1, x0:ix + 1].astype(np.uint8), 8)
     comps = sorted((st[i] for i in range(1, n) if 7 <= st[i][3] <= 13 and 2 <= st[i][2] <= 11 and st[i][4] >= 8),
                    key=lambda c: -c[0])
@@ -583,6 +606,13 @@ class KillCounterTracker:
         self.last, self.repeats = None, 0
         self.last_read_time = -1e9
 
+    def reset(self, own=0):
+        """Reset kill counter state when a match starts or ends with victory."""
+        self.own = own
+        self.dead = False
+        self.last = None
+        self.repeats = 0
+
     def died(self):
         self.dead = True
 
@@ -599,12 +629,14 @@ class KillCounterTracker:
         self.last = value
         if self.repeats != self.stable:
             return 0             # not stable yet (or already handled)
-        if self.own is None or value == 0:
-            self.own, self.dead = value, False   # first look, or a new match
-            return 0
         if self.dead:
+            # Check dead before value == 0 so spectating a 0-kill teammate
+            # doesn't clear dead and count their kills as yours.
             if value == self.own:
                 self.dead = False  # your own HUD is back: rebooted
+            return 0
+        if self.own is None or value == 0:
+            self.own, self.dead = value, False   # first look, or a new match
             return 0
         if self.own < value <= self.own + self.max_jump:
             new, self.own = value - self.own, value
@@ -625,6 +657,34 @@ def active_window_title():
     return buf.value
 
 
+def active_process_name():
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return None
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not handle:
+        return None
+    try:
+        size = wintypes.DWORD(260)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value)
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def idle_seconds():
     """Seconds since the last keyboard/mouse input (Windows only)."""
     if sys.platform != "win32":
@@ -637,12 +697,18 @@ def idle_seconds():
     info = LASTINPUTINFO()
     info.cbSize = ctypes.sizeof(info)
     ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
-    return (ctypes.windll.kernel32.GetTickCount() - info.dwTime) / 1000.0
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetTickCount64.restype = ctypes.c_uint64
+    elapsed_ms = (kernel32.GetTickCount64() - info.dwTime) & 0xFFFFFFFF
+    return elapsed_ms / 1000.0
 
 
 def activity():
     title = active_window_title() or ""
-    return {"app": title[:80], "gaming": "fortnite" in title.lower(), "idle_s": idle_seconds()}
+    proc = active_process_name() or ""
+    proc_l = proc.lower()
+    gaming = proc_l.startswith("fortnite") or title.strip().lower() == "fortnite"
+    return {"app": (proc or title)[:80], "gaming": gaming, "idle_s": idle_seconds()}
 
 
 # ---------- modes ----------
@@ -675,6 +741,15 @@ def run_test(path, templates, hud=None):
         print(f"{os.path.basename(f)}: {detail}   -> {', '.join(hits) or 'nothing'}  ({ms:.0f} ms)")
 
 
+def _prune_old_files(folder, pattern, keep):
+    files = sorted(glob.glob(os.path.join(folder, pattern)), key=os.path.getmtime)
+    for path in files[:-keep] if len(files) > keep else ():
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def run_live(args, templates, hud=None):
     import mss
     import paho.mqtt.client as mqtt
@@ -682,19 +757,27 @@ def run_live(args, templates, hud=None):
     client = None
     if args.broker:
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="desk-detector")
-        client.connect(args.broker, args.port)
+        client.reconnect_delay_set(min_delay=1, max_delay=10)
+        while True:
+            try:
+                client.connect(args.broker, args.port)
+                break
+            except OSError as e:
+                print(f"waiting for MQTT broker {args.broker}:{args.port} ({e})...")
+                time.sleep(2)
         client.loop_start()
     else:
         print("no --broker given: detecting only, nothing is sent")
 
     def publish(topic, payload):
         if client:
-            client.publish(topic, json.dumps(payload))
+            qos = 1 if topic == T_GAME else 0
+            client.publish(topic, json.dumps(payload), qos=qos)
 
     confirm = ConfirmFilter(frames=CONFIRM_FRAMES, cooldown=COOLDOWNS, end_after=END_AFTER)
     banner_kills, popup_kills, merger = KillCounter(), KillCounter(), KillMerger()
     counter = KillCounterTracker()
-    COUNTER_FRESH = 20.0  # s: banners only count when the kill counter hasn't been readable this long
+    COUNTER_FRESH = 6.0  # s: banners only count when the kill counter hasn't been readable this long
     pool = make_pool()
     saver = None
     if args.save_every:
@@ -712,6 +795,8 @@ def run_live(args, templates, hud=None):
         # at afterward without recording the whole game.
         shots = os.path.join(args.log_dir, "shots")
         os.makedirs(shots, exist_ok=True)
+        _prune_old_files(args.log_dir, "detector_*.log", 20)
+        _prune_old_files(shots, "*.jpg", 200)
         log = open(os.path.join(args.log_dir, time.strftime("detector_%Y%m%d_%H%M%S.log")), "a", buffering=1)
         print(f"logging to {log.name}")
         if saver is None:
@@ -728,91 +813,116 @@ def run_live(args, templates, hud=None):
     frame_no = 0
     loop_times = []
 
-    with mss.mss() as sct:
-        monitor = sct.monitors[args.monitor]
-        print(f"capturing monitor {args.monitor} ({monitor['width']}x{monitor['height']}) "
-              f"at up to {args.fps} fps; events with templates: {', '.join(templates) or 'none'}")
-        while True:
-            start = time.time()
-            frame = cv2.cvtColor(np.array(sct.grab(monitor)), cv2.COLOR_BGRA2BGR)
+    try:
+        with mss.mss() as sct:
+            monitor = sct.monitors[args.monitor]
+            print(f"capturing monitor {args.monitor} ({monitor['width']}x{monitor['height']}) "
+                  f"at up to {args.fps} fps; events with templates: {', '.join(templates) or 'none'}")
+            while True:
+                start = time.monotonic()
+                try:
+                    frame = cv2.cvtColor(np.array(sct.grab(monitor)), cv2.COLOR_BGRA2BGR)
+                except Exception as e:
+                    print(f"screen capture skipped ({e})")
+                    note(f"capture skipped: {e}")
+                    time.sleep(0.5)
+                    continue
 
-            if templates:
-                skip = SLOW_EVENTS if frame_no % SLOW_EVERY else set()
-                frame_no += 1
-                scores = detect(frame, templates, pool, skip=skip)
-                if scores.get("spectating", 0) >= THRESHOLDS["spectating"]:
-                    last_spectating = start
-                spectating = start - last_spectating < SPECTATING_HOLD
-                # Kills are counted separately so back-to-back kills each count
-                if "elim" in scores:
-                    nb = banner_kills.update(scores.banner, start, strong=scores.banner_score >= STRONG_SCORE,
-                                             hold=scores.banner_hold)
-                    np_ = popup_kills.update(scores.popup, start, strong=scores.popup_score >= STRONG_SCORE,
-                                             hold=scores.popup_hold)
-                    n = merger.add("banner", nb, start) + merger.add("popup", np_, start)
-                    if (nb or np_) and not n:
-                        note(f"elim {'banner' if nb else 'popup'} x{nb or np_} = kill already counted")
-                    if n and start - counter.last_read_time < COUNTER_FRESH:
-                        note(f"banner/popup elim x{n} (kill counter is used instead)")
-                        n = 0
-                    elif n:
-                        counter.add_external(n)
-                    if n and spectating:
-                        print(f"(teammate's elim x{n} while spectating - not sent)")
-                        note(f"elim x{n} NOT SENT (spectating)", frame, "elim_spectating")
-                    elif n:
-                        for _ in range(n):
-                            publish(T_GAME, {"type": "elim"})
-                        print(f"EVENT: elim x{n}  (on screen {scores.kills}, score {scores.kill_score:.2f})")
-                        note(f"EVENT elim x{n} on_screen={scores.kills} score={scores.kill_score:.2f}", frame, "elim")
-                if hud:
-                    value = read_kills(frame, hud)
-                    before = counter.own
-                    n = counter.update(value, start)
-                    if n:
-                        for _ in range(n):
-                            publish(T_GAME, {"type": "elim"})
-                        print(f"EVENT: elim x{n}  (kill counter {before} -> {counter.own})")
-                        note(f"EVENT elim x{n} kill_counter {before}->{counter.own}", frame, "elim")
-                    elif counter.repeats == counter.stable and value != before:
-                        note(f"kill counter reads {value} (own {counter.own}, dead={counter.dead})")
-                others = {e: s for e, s in scores.items() if e not in ("elim", "spectating")}
-                seen = {e for e, s in others.items() if s >= THRESHOLDS[e]}
-                strong = {e for e in seen if others[e] >= STRONG_SCORE}
-                for event in confirm.update(seen, start, strong, checked=set(others)):
-                    if spectating and event == "knocked":
-                        print("(teammate knocked while spectating - not sent)")
-                        continue
-                    publish(T_GAME, {"type": event})
-                    print(f"EVENT: {event}  (score {scores[event]:.2f})")
-                    if event == "eliminated":
-                        counter.died()
-                    note(f"EVENT {event} score={scores[event]:.2f}", frame, event)
-                for e, v in scores.items():
-                    peak[e] = max(peak.get(e, 0.0), v)
-                peak["kills"] = max(peak.get("kills", 0), scores.kills)
-                if log and start - last_log >= 1:
-                    last_log = start
-                    note("  ".join(f"{e}={v:.2f}" if e != "kills" else f"kills={v}" for e, v in peak.items()))
-                    peak.clear()
-                if args.debug and start - last_debug >= 1:
-                    last_debug = start
-                    fps = len(loop_times) / max(sum(loop_times), 1e-6)
-                    loop_times.clear()
-                    print(f"  [{fps:.1f} fps] " + "  ".join(f"{e}={s:.2f}" for e, s in scores.items())
-                          + (f"  kills on screen={scores.kills}" if "elim" in scores else ""))
+                if templates:
+                    skip = SLOW_EVENTS if frame_no % SLOW_EVERY else set()
+                    frame_no += 1
+                    scores = detect(frame, templates, pool, skip=skip)
+                    if scores.get("spectating", 0) >= THRESHOLDS["spectating"]:
+                        last_spectating = start
+                    spectating = start - last_spectating < SPECTATING_HOLD
 
-            if start - last_activity >= 5:
-                last_activity = start
-                publish(T_ACTIVITY, activity())
+                    # Confirm match_start / eliminated / victory / knocked BEFORE kill reading
+                    # so counter.died() / counter.reset() take effect on this exact frame.
+                    others = {e: s for e, s in scores.items() if e not in ("elim", "spectating")}
+                    seen = {e for e, s in others.items() if s >= THRESHOLDS[e]}
+                    strong = {e for e in seen if others[e] >= STRONG_SCORE}
+                    for event in confirm.update(seen, start, strong, checked=set(others)):
+                        if spectating and event == "knocked":
+                            print("(teammate knocked while spectating - not sent)")
+                            continue
+                        publish(T_GAME, {"type": event})
+                        print(f"EVENT: {event}  (score {scores[event]:.2f})")
+                        if event == "eliminated":
+                            counter.died()
+                        elif event == "match_start":
+                            counter.reset(own=0)
+                        elif event == "victory":
+                            counter.reset(own=None)
+                        note(f"EVENT {event} score={scores[event]:.2f}", frame, event)
 
-            if args.save_every and start - last_save >= args.save_every:
-                last_save = start
-                saver.submit(cv2.imwrite, os.path.join(args.save_dir, f"frame_{int(start * 1000)}.png"),
-                             frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])  # fast save, bigger file
+                    # Kills are counted separately so back-to-back kills each count
+                    if "elim" in scores:
+                        nb = banner_kills.update(scores.banner, start, strong=scores.banner_score >= STRONG_SCORE,
+                                                 hold=scores.banner_hold)
+                        np_ = popup_kills.update(scores.popup, start, strong=scores.popup_score >= STRONG_SCORE,
+                                                 hold=scores.popup_hold)
+                        n = merger.add("banner", nb, start) + merger.add("popup", np_, start)
+                        if (nb or np_) and not n:
+                            note(f"elim {'banner' if nb else 'popup'} x{nb or np_} = kill already counted")
+                        if n and start - counter.last_read_time < COUNTER_FRESH:
+                            note(f"banner/popup elim x{n} (kill counter is used instead)")
+                            n = 0
+                        elif n and (spectating or counter.dead):
+                            print(f"(teammate's elim x{n} while spectating/dead - not sent)")
+                            note(f"elim x{n} NOT SENT (spectating/dead)", frame, "elim_spectating")
+                            n = 0
+                        elif n:
+                            counter.add_external(n)
+                            for _ in range(n):
+                                publish(T_GAME, {"type": "elim"})
+                            print(f"EVENT: elim x{n}  (on screen {scores.kills}, score {scores.kill_score:.2f})")
+                            note(f"EVENT elim x{n} on_screen={scores.kills} score={scores.kill_score:.2f}", frame, "elim")
+                    if hud and not spectating:
+                        value = read_kills(frame, hud)
+                        before = counter.own
+                        n = counter.update(value, start)
+                        if n:
+                            for _ in range(n):
+                                publish(T_GAME, {"type": "elim"})
+                            print(f"EVENT: elim x{n}  (kill counter {before} -> {counter.own})")
+                            note(f"EVENT elim x{n} kill_counter {before}->{counter.own}", frame, "elim")
+                        elif counter.repeats == counter.stable and value != before:
+                            note(f"kill counter reads {value} (own {counter.own}, dead={counter.dead})")
 
-            time.sleep(max(0.0, 1.0 / args.fps - (time.time() - start)))
-            loop_times.append(time.time() - start)
+                    for e, v in scores.items():
+                        peak[e] = max(peak.get(e, 0.0), v)
+                    peak["kills"] = max(peak.get("kills", 0), scores.kills)
+                    if log and start - last_log >= 1:
+                        last_log = start
+                        note("  ".join(f"{e}={v:.2f}" if e != "kills" else f"kills={v}" for e, v in peak.items()))
+                        peak.clear()
+                    if args.debug and start - last_debug >= 1:
+                        last_debug = start
+                        fps = len(loop_times) / max(sum(loop_times), 1e-6)
+                        loop_times.clear()
+                        print(f"  [{fps:.1f} fps] " + "  ".join(f"{e}={s:.2f}" for e, s in scores.items())
+                              + (f"  kills on screen={scores.kills}" if "elim" in scores else ""))
+
+                if start - last_activity >= 5:
+                    last_activity = start
+                    publish(T_ACTIVITY, activity())
+
+                if args.save_every and start - last_save >= args.save_every:
+                    last_save = start
+                    saver.submit(cv2.imwrite, os.path.join(args.save_dir, f"frame_{int(time.time() * 1000)}.png"),
+                                 frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])  # fast save, bigger file
+
+                time.sleep(max(0.0, 1.0 / args.fps - (time.monotonic() - start)))
+                loop_times.append(time.monotonic() - start)
+    finally:
+        if log:
+            log.close()
+        pool.shutdown(wait=False)
+        if saver:
+            saver.shutdown(wait=True)
+        if client:
+            client.loop_stop()
+            client.disconnect()
 
 
 def main():

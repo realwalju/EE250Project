@@ -16,6 +16,7 @@ AI-assisted: initial version generated with Claude (Anthropic), then reviewed
 and tested by the team.
 """
 
+import math
 import os
 import threading
 import time
@@ -51,7 +52,10 @@ def _font(size, bold=False):
                          "arialbd.ttf" if bold else "arial.ttf"), size)
     except OSError:
         pass
-    return ImageFont.load_default(size=size)
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def draw_face(d, cx, cy, r, mood, color=BLACK):
@@ -245,7 +249,9 @@ def render(state, size=DEFAULT_SIZE):
     for x in (32, 44):
         d.rounded_rectangle((x, 31, x + 6, 45), radius=3, fill=BLACK)
     d.text((64, 30), "DESK COMPANION", font=_font(18, bold=True), fill=BLACK, anchor="lt")
-    mode = "STUDY" if state.get("study_mode") else ("IN MATCH" if state.get("in_match") else "LOBBY")
+    mode = ("STUDY" if state.get("study_mode")
+            else ("IN MATCH" if state.get("in_match")
+                  else ("SPECTATING" if state.get("match_state") == "dead" else "LOBBY")))
     mode_font = _font(15, bold=True)
     mode_width = round(d.textlength(mode, font=mode_font)) + 32
     d.rounded_rectangle((768 - mode_width, 22, 768, 55), radius=16, outline=BLACK, width=2)
@@ -262,7 +268,8 @@ def render(state, size=DEFAULT_SIZE):
     sess = state.get("session", {})
     sensors = state.get("sensors", {})
     temp = sensors.get("temp_c")
-    temp_str = f"{temp * 9 / 5 + 32:.0f}\N{DEGREE SIGN}F" if isinstance(temp, (int, float)) else "--"
+    valid_temp = isinstance(temp, (int, float)) and not isinstance(temp, bool) and math.isfinite(temp)
+    temp_str = f"{temp * 9 / 5 + 32:.0f}\N{DEGREE SIGN}F" if valid_temp else "--"
     clock = datetime.now().strftime("%I:%M %p").lstrip("0")
     items = ((32, "GAMES", str(sess.get("games", 0))),
              (164, "WINS", str(sess.get("wins", 0))),
@@ -311,7 +318,8 @@ class _Waveshare:
         self.rotate = h > w  # some panels are natively portrait: draw landscape, then rotate
         self.size = (h, w) if self.rotate else (w, h)
         # 7-colour / 6-colour panels end in "f" or "e" (epd7in3f, epd7in3e); the rest are black/white
-        self.color = model.endswith(("f", "e")) if color is None else color
+        self.is_color_panel = model.endswith(("f", "e"))
+        self.color = self.is_color_panel if color is None else color
         self.palette = SEVEN_COLOR if model.endswith("f") else SPECTRA6
         self.name = f"Waveshare {model}"
 
@@ -322,14 +330,18 @@ class _Waveshare:
             img = snap_to_palette(img, self.palette)
         else:
             # Threshold instead of dithering, so coloured parts become solid black
-            img = img.convert("L").point(lambda p: 0 if p < 160 else 255, mode="1")
+            bw = img.convert("L").point(lambda p: 0 if p < 160 else 255, mode="1")
+            # Colour panels (e.g. epd7in3e) expect RGB buffers even in monochrome mode
+            img = bw.convert("RGB") if self.is_color_panel else bw
         self.epd.init()
-        buf = self.epd.getbuffer(img)
         try:
-            self.epd.display(buf)
-        except TypeError:  # 3-colour (b/c) panels take a black and a red buffer
-            self.epd.display(buf, self.epd.getbuffer(Image.new("1", img.size, 255)))
-        self.epd.sleep()  # low-power mode between refreshes; protects the panel
+            buf = self.epd.getbuffer(img)
+            try:
+                self.epd.display(buf)
+            except TypeError:  # 3-colour (b/c) panels take a black and a red buffer
+                self.epd.display(buf, self.epd.getbuffer(Image.new("1", img.size, 255)))
+        finally:
+            self.epd.sleep()  # low-power mode between refreshes; protects the panel
 
 
 class _Inky:
@@ -347,9 +359,15 @@ class _Inky:
 
 
 class EinkDisplay:
+    @staticmethod
+    def _clock():
+        # Prefer monotonic time so NTP jumps can't freeze or bypass rate limits,
+        # while staying compatible with tests that monkeypatch eink.time.time.
+        return time.monotonic() if hasattr(time, "monotonic") else time.time()
+
     def __init__(self, min_interval=60.0, model=None, color=None):
         self.min_interval = min_interval
-        self.last_refresh = 0.0
+        self.last_refresh = -1e9
         self.pending = None
         self.pending_force = False
         self.busy = False
@@ -372,7 +390,7 @@ class EinkDisplay:
             self.pending_force = self.pending_force or force
             if self.busy:
                 return  # the running refresh will handle a forced update afterward
-            wait = self.min_interval - (time.time() - self.last_refresh)
+            wait = self.min_interval - (self._clock() - self.last_refresh)
             if not self.pending_force and wait > 0:
                 # Too soon: show it once the rate limit allows, so in-match
                 # reactions still appear (just a little later).
@@ -394,7 +412,7 @@ class EinkDisplay:
             if self.busy or self.pending is None:
                 return
             # A forced update may have happened since this timer was created.
-            wait = self.min_interval - (time.time() - self.last_refresh)
+            wait = self.min_interval - (self._clock() - self.last_refresh)
             if not self.pending_force and wait > 0:
                 self._schedule_refresh(wait)
                 return
@@ -411,7 +429,7 @@ class EinkDisplay:
                     self.busy = False
                     if self.pending is not None:
                         # Soft reactions can arrive while the panel is busy.
-                        self._schedule_refresh(self.min_interval - (time.time() - self.last_refresh))
+                        self._schedule_refresh(self.min_interval - (self._clock() - self.last_refresh))
                     return
                 state, self.pending, self.pending_force = self.pending, None, False
             first = False
@@ -424,4 +442,4 @@ class EinkDisplay:
             except Exception as e:
                 print(f"e-ink refresh failed: {e}")
             with self.lock:
-                self.last_refresh = time.time()
+                self.last_refresh = self._clock()

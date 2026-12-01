@@ -63,6 +63,8 @@ DASHBOARD_HTML = """<!doctype html>
   td, th { text-align: left; padding: 6px 4px; border-bottom: 1px solid #22272e; }
   .win { color: #f5c542; } .loss { color: #e05555; }
   #status.ok { color: #4caf50; } #status.bad { color: #e05555; }
+  .wide { grid-column: 1 / -1; }
+  @media (min-width: 960px) { .wide { grid-column: span 2; } }
 </style></head><body>
 <header><h1>Fortnite Desk Companion</h1><span id="status" class="bad">connecting...</span></header>
 <div class="grid">
@@ -84,8 +86,10 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="card"><h2>Room</h2>
     <div class="row"><span class="muted">Temperature</span><span id="temp">-</span></div>
     <div class="row"><span class="muted">Desk vibration (last 5 s)</span><span id="vib">-</span></div>
+    <div class="row"><span class="muted">Sensor link</span><span id="sensor-link">-</span></div>
+    <div class="row"><span class="muted">Nodes online</span><span id="devices">-</span></div>
   </div>
-  <div class="card" style="grid-column: span 2"><h2>Event log</h2><div id="log"></div></div>
+  <div class="card wide"><h2>Event log</h2><div id="log"></div></div>
   <div class="card"><h2>Matches</h2>
     <table><thead><tr><th>#</th><th>Result</th><th>Elims</th><th>Time</th></tr></thead><tbody id="matches"></tbody></table>
   </div>
@@ -98,7 +102,8 @@ async function poll() {
   try {
     const s = await (await fetch('/api/state')).json();
     $('status').textContent = 'live'; $('status').className = 'ok';
-    $('mode').textContent = s.study_mode ? 'Study mode' : (s.in_match ? 'In match' : 'Lobby');
+    $('mode').textContent = s.study_mode ? 'Study mode'
+      : (s.in_match ? 'In match' : (s.match_state === 'dead' ? 'Spectating' : 'Lobby'));
     $('elims').textContent = s.match ? s.match.elims : '-';
     $('knocks').textContent = s.match ? s.match.knocks : '-';
     const ss = s.companion.session;
@@ -113,6 +118,10 @@ async function poll() {
     const r = s.sensors || {};
     $('temp').textContent = (typeof r.temp_c === 'number') ? `${(r.temp_c * 9/5 + 32).toFixed(1)} F` : '-';
     $('vib').textContent = s.vib_recent;
+    $('sensor-link').textContent = (typeof s.sensor_age_s === 'number')
+      ? (s.sensor_age_s > 15 ? `stale (${Math.round(s.sensor_age_s)} s)` : 'live') : '-';
+    const devs = Object.entries(s.devices || {}).map(([k, v]) => `${k.replace('desk-', '')}: ${v.online ? 'on' : 'off'}`);
+    $('devices').textContent = devs.length ? devs.join(', ') : '-';
     $('matches').innerHTML = '';
     for (const m of s.matches) {
       const tr = document.createElement('tr');
@@ -122,6 +131,11 @@ async function poll() {
       $('matches').appendChild(tr);
     }
     const ev = await (await fetch('/api/events?since=' + lastId)).json();
+    if (ev.last_id < lastId) {
+      const resync = await (await fetch('/api/events?since=0')).json();
+      ev.events = resync.events;
+      ev.last_id = resync.last_id;
+    }
     for (const e of ev.events) {
       const div = document.createElement('div');
       div.textContent = `${fmtTime(e.ts)}  ${e.kind.padEnd(9)} ${JSON.stringify(e.data)}`;
