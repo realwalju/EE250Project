@@ -550,12 +550,17 @@ def read_kills(frame_bgr, hud):
     gray = cv2.cvtColor(box, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(box, cv2.COLOR_BGR2HSV)
     white = (hsv[..., 2] >= 170) & (hsv[..., 1] <= 80)   # HUD text is white; bright grass isn't
-    bright = white.astype(np.float32)
+    # Partway through some matches the skull turns red (with a "+" or crown
+    # badge and sparkles) and stays red, so look for it in white and in red
+    # separately and keep the better match. The digits stay white.
+    hue = hsv[..., 0]
+    red = ((hue >= 165) | (hue <= 3)) & (hsv[..., 1] >= 170) & (hsv[..., 2] >= 200)
     # On a pale background (sky, snow) the whole area is "white": keep only
     # thin strokes that are brighter than what's right around them
     tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
     strokes = white & (tophat >= 18)
-    r = cv2.matchTemplate(bright, hud["icon"], cv2.TM_CCOEFF_NORMED)
+    r = np.maximum(cv2.matchTemplate(white.astype(np.float32), hud["icon"], cv2.TM_CCOEFF_NORMED),
+                   cv2.matchTemplate(red.astype(np.float32), hud["icon"], cv2.TM_CCOEFF_NORMED))
     _, score, _, (ix, iy) = cv2.minMaxLoc(r)
     if score < 0.6:
         return None
@@ -782,6 +787,13 @@ def run_live(args, templates, hud=None):
     banner_kills, popup_kills, merger = KillCounter(), KillCounter(), KillMerger()
     counter = KillCounterTracker()
     COUNTER_FRESH = 6.0  # s: banners only count when the kill counter hasn't been readable this long
+    # A banner kill held back for the counter is still sent if the counter
+    # goes unreadable right after it (new HUD look, effect over it) and so
+    # never confirms it. If the counter keeps reading and doesn't go up, the
+    # banner was wrong and is dropped.
+    COUNTER_CONFIRM = 8.0   # s to wait for the counter to confirm a held-back kill
+    COUNTER_DARK = 2.0      # counter not read since this long after the kill = it went dark
+    held = []               # times of banner/popup kills waiting for the counter
     pool = make_pool()
     saver = None
     if args.save_every:
@@ -856,6 +868,7 @@ def run_live(args, templates, hud=None):
                             counter.died()
                         elif event == "match_start":
                             counter.reset(own=0)
+                            held.clear()
                         elif event == "victory":
                             counter.reset(own=None)
                         note(f"EVENT {event} score={scores[event]:.2f}", frame, event)
@@ -871,6 +884,7 @@ def run_live(args, templates, hud=None):
                             note(f"elim {'banner' if nb else 'popup'} x{nb or np_} = kill already counted")
                         if n and start - counter.last_read_time < COUNTER_FRESH:
                             note(f"banner/popup elim x{n} (kill counter is used instead)")
+                            held.extend([start] * n)
                             n = 0
                         elif n and (spectating or counter.dead):
                             print(f"(teammate's elim x{n} while spectating/dead - not sent)")
@@ -887,12 +901,26 @@ def run_live(args, templates, hud=None):
                         before = counter.own
                         n = counter.update(value, start)
                         if n:
+                            del held[:n]   # the counter confirmed these
                             for _ in range(n):
                                 publish(T_GAME, {"type": "elim"})
                             print(f"EVENT: elim x{n}  (kill counter {before} -> {counter.own})")
                             note(f"EVENT elim x{n} kill_counter {before}->{counter.own}", frame, "elim")
                         elif counter.repeats == counter.stable and value != before:
                             note(f"kill counter reads {value} (own {counter.own}, dead={counter.dead})")
+
+                    # Held-back kills the counter never confirmed
+                    while held and start - held[0] >= COUNTER_CONFIRM:
+                        t = held.pop(0)
+                        if counter.dead or spectating:
+                            note("held elim dropped (dead/spectating)")
+                        elif counter.last_read_time < t + COUNTER_DARK:
+                            counter.add_external(1)
+                            publish(T_GAME, {"type": "elim"})
+                            print("EVENT: elim x1  (banner; kill counter went unreadable)")
+                            note("EVENT elim x1 banner, kill counter unreadable since the kill", frame, "elim")
+                        else:
+                            note(f"held elim dropped: kill counter still reads {counter.own}")
 
                     for e, v in scores.items():
                         peak[e] = max(peak.get(e, 0.0), v)

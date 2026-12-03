@@ -805,8 +805,9 @@ def test_white_text_prompt_matches_over_any_background(tmp_path):
             < d.THRESHOLDS["match_start"]
 
 
-def _hud_frame(kills, seed=0):
-    """A 1080p frame with the top-right kill counter drawn from the saved templates."""
+def _hud_frame(kills, seed=0, red_icon=False):
+    """A 1080p frame with the top-right kill counter drawn from the saved templates.
+    red_icon: the red skull some matches switch to partway through."""
     import detector as d
     rng = np.random.default_rng(seed)
     img = (rng.random((1080, 1920, 3)) * 90).astype(np.uint8)
@@ -814,7 +815,10 @@ def _hud_frame(kills, seed=0):
     strip = cv2.imread(os.path.join(d.HUD_DIR, "digits.png"), cv2.IMREAD_GRAYSCALE)
     w = strip.shape[1] // 10
     cv2.rectangle(img, (1686, 31), (1710, 56), (60, 60, 60), -1)   # dark icon plate
-    img[34:34 + icon.shape[0], 1689:1689 + icon.shape[1]] = icon[..., None]
+    patch = icon[..., None].astype(np.float32) / 255
+    color = np.array([70, 20, 255] if red_icon else [255, 255, 255], np.float32)  # BGR
+    plate = img[34:34 + icon.shape[0], 1689:1689 + icon.shape[1]].astype(np.float32)
+    img[34:34 + icon.shape[0], 1689:1689 + icon.shape[1]] = (patch * color + (1 - patch) * plate).astype(np.uint8)
     x = 1680
     for ch in reversed(str(kills)):
         g = strip[:, int(ch) * w:(int(ch) + 1) * w]
@@ -831,5 +835,6 @@ def test_reads_the_hud_kill_counter():
     assert hud is not None
     for k in (0, 1, 4, 7, 12, 39):
         assert d.read_kills(_hud_frame(k, seed=k), hud) == k
+        assert d.read_kills(_hud_frame(k, seed=k, red_icon=True), hud) == k
     blank = (np.random.default_rng(9).random((1080, 1920, 3)) * 90).astype(np.uint8)
     assert d.read_kills(blank, hud) is None
