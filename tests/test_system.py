@@ -135,6 +135,16 @@ def test_fast_requeue_after_death_starts_new_match():
     assert hub.match.in_match and hub.match.match_id == 2
 
 
+def test_tick_closes_a_stale_match_without_the_sensor_board():
+    hub, sent = make_hub()
+    hub.handle(T_GAME, {"type": "match_start"}, 0.0)
+    hub.tick(100.0)
+    assert hub.match.in_match
+    hub.tick(MatchState.MAX_MATCH + 1)
+    assert not hub.match.in_match
+    assert effects(sent)[-1] == "lobby"
+
+
 def test_non_gaming_activity_and_malformed_payloads():
     hub, sent = make_hub()
     _game(hub, "match_start", 0)
@@ -378,6 +388,65 @@ def test_older_match_recap_cannot_replace_newer_result(monkeypatch):
     updated = companion.snapshot()
     assert updated["last_recap"]["match_id"] == 2
     assert updated["mood"] == "happy" and updated["message"] == "Recap 2."
+
+
+def test_loss_recap_cannot_replace_the_same_matchs_squad_win(monkeypatch):
+    from companion import Companion
+
+    jobs = _defer_recaps(monkeypatch)
+    companion = Companion()
+    monkeypatch.setattr(companion, "_llm_recap", lambda s: f"Recap {s['result']}.")
+    companion.on_match_end(dict(_summary(1), result="loss"))
+    companion.on_match_end(_summary(1))  # squad won after you died
+    jobs[1]()
+    jobs[0]()
+    assert companion.snapshot()["last_recap"]["text"] == "Recap win."
+
+
+def test_unknown_or_malformed_game_event_is_ignored():
+    hub, sent = make_hub()
+    hub.handle(T_GAME, {"type": "match_start"}, 0.0)
+    hub.handle(T_GAME, {"type": ["victory"]}, 5.0)  # used to raise TypeError and stop the MQTT loop
+    hub.handle(T_GAME, {"type": "dance"}, 6.0)
+    assert hub.match.in_match and hub.match.stats["elims"] == 0
+
+
+def test_missed_end_screen_saves_the_old_match_at_the_next_bus():
+    hub, _ = make_hub()
+    hub.handle(T_GAME, {"type": "match_start"}, 0.0)
+    hub.handle(T_GAME, {"type": "elim"}, 60.0)
+    hub.handle(T_GAME, {"type": "match_start"}, 900.0)  # no victory/eliminated seen
+    matches = hub.web_state()["matches"]
+    assert len(matches) == 1 and matches[0]["elims"] == 1 and matches[0]["result"] == "ended"
+    assert hub.match.in_match and hub.match.stats["match_id"] == 2
+
+
+def test_stray_elim_right_after_a_win_is_not_a_new_match():
+    hub, _ = make_hub()
+    hub.handle(T_GAME, {"type": "match_start"}, 0.0)
+    hub.handle(T_GAME, {"type": "victory"}, 600.0)
+    hub.handle(T_GAME, {"type": "elim"}, 605.0)
+    assert hub.match.state == "lobby" and hub.match.match_id == 1
+    hub.handle(T_GAME, {"type": "elim"}, 700.0)  # much later: hub assumes it missed the bus
+    assert hub.match.in_match and hub.match.match_id == 2
+    hub.handle(T_GAME, {"type": "eliminated"}, 800.0)
+    hub.handle(T_GAME, {"type": "match_end"}, 810.0)
+    hub.handle(T_GAME, {"type": "elim"}, 812.0)
+    assert hub.match.state == "lobby" and hub.match.match_id == 2
+
+
+def test_feed_catches_up_without_skipping_events():
+    hub, _ = make_hub()
+    for i in range(120):
+        hub.add_feed("test", {"i": i})
+    seen, since = [], 10  # the page last saw event 10, then 110 more arrived
+    while True:
+        page = hub.feed_since(since)
+        if not page["events"]:
+            break
+        seen += [e["data"]["i"] for e in page["events"]]
+        since = page["last_id"]
+    assert seen == list(range(10, 120))
 
 
 def test_companion_recap_falls_back_without_api_key(monkeypatch):

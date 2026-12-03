@@ -52,6 +52,7 @@ import numpy as np
 
 T_GAME = "desk/game/event"
 T_ACTIVITY = "desk/pc/activity"
+T_STATUS = "desk/status/desk-detector"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE_DIR = os.path.join(HERE, "templates")
@@ -758,6 +759,9 @@ def run_live(args, templates, hud=None):
     if args.broker:
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="desk-detector")
         client.reconnect_delay_set(min_delay=1, max_delay=10)
+        # Online/offline status for the dashboard, like the ESP32s (birth + last will)
+        client.will_set(T_STATUS, json.dumps({"online": False}), qos=1, retain=True)
+        client.on_connect = lambda c, *_: c.publish(T_STATUS, json.dumps({"online": True}), qos=1, retain=True)
         while True:
             try:
                 client.connect(args.broker, args.port)
@@ -812,6 +816,7 @@ def run_live(args, templates, hud=None):
                 saver.submit(cv2.imwrite, os.path.join(shots, name), frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
     frame_no = 0
     loop_times = []
+    pending_save = None
 
     try:
         with mss.mss() as sct:
@@ -907,13 +912,17 @@ def run_live(args, templates, hud=None):
                     last_activity = start
                     publish(T_ACTIVITY, activity())
 
-                if args.save_every and start - last_save >= args.save_every:
+                # skip a screenshot while the last one is still being written (bounded memory)
+                writer_free = pending_save is None or pending_save.done()
+                if args.save_every and start - last_save >= args.save_every and writer_free:
                     last_save = start
-                    saver.submit(cv2.imwrite, os.path.join(args.save_dir, f"frame_{int(time.time() * 1000)}.png"),
-                                 frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])  # fast save, bigger file
+                    pending_save = saver.submit(
+                        cv2.imwrite, os.path.join(args.save_dir, f"frame_{int(time.time() * 1000)}.png"),
+                        frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])  # fast save, bigger file
 
                 time.sleep(max(0.0, 1.0 / args.fps - (time.monotonic() - start)))
-                loop_times.append(time.monotonic() - start)
+                if args.debug:
+                    loop_times.append(time.monotonic() - start)
     finally:
         if log:
             log.close()
@@ -921,8 +930,18 @@ def run_live(args, templates, hud=None):
         if saver:
             saver.shutdown(wait=True)
         if client:
+            # a clean disconnect skips the last will, so say offline ourselves
+            # A clean disconnect cancels the last will, so only disconnect once
+            # "offline" is confirmed; otherwise just drop the connection and the
+            # broker publishes the will for us.
+            try:
+                info = client.publish(T_STATUS, json.dumps({"online": False}), qos=1, retain=True)
+                info.wait_for_publish(2)
+                if info.is_published():
+                    client.disconnect()
+            except (RuntimeError, ValueError):
+                pass  # not connected
             client.loop_stop()
-            client.disconnect()
 
 
 def main():
@@ -960,7 +979,10 @@ def main():
     if args.test:
         run_test(args.test, templates, hud)
     else:
-        run_live(args, templates, hud)
+        try:
+            run_live(args, templates, hud)
+        except KeyboardInterrupt:
+            print("stopped")
 
 
 if __name__ == "__main__":

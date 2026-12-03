@@ -1,3 +1,8 @@
 dependencies:
   # Espressif's WS2812 driver (uses the RMT peripheral); 3.x supports ESP-IDF v5 and v6
   espressif/led_strip: "^3.0.0"
+  # ESP-IDF v6 removed the built-in "json" (cJSON) component; v5 uses the built-in one
+  espressif/cjson:
+    version: "^1.7.19"
+    rules:
+      - if: "idf_version >=6.0"

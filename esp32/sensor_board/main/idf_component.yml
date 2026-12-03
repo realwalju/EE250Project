@@ -1,0 +1,6 @@
+dependencies:
+  # ESP-IDF v6 removed the built-in "json" (cJSON) component; v5 uses the built-in one
+  espressif/cjson:
+    version: "^1.7.19"
+    rules:
+      - if: "idf_version >=6.0"

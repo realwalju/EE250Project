@@ -25,7 +25,8 @@ static const char *TAG = "desk_net";
 #define RX_BUF_SIZE       512
 
 static esp_mqtt_client_handle_t s_mqtt;
-static atomic_bool s_connected = false;
+static atomic_bool s_connected = false;  // MQTT session up (set by MQTT events only)
+static atomic_bool s_have_ip = false;    // Wi-Fi up with an IP
 static const char *const *s_topics;
 static int s_n_topics;
 static desk_msg_cb s_on_message;
@@ -60,16 +61,25 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        atomic_store(&s_connected, false);
+        // Only s_have_ip changes here. s_connected is left to the MQTT events:
+        // after a quick Wi-Fi blip the TCP session can survive, and then
+        // MQTT_EVENT_CONNECTED never fires again to set it back to true.
+        atomic_store(&s_have_ip, false);
         ESP_LOGW(TAG, "Wi-Fi disconnected, retrying in %d ms", s_retry_ms);
         schedule_wifi_retry();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         s_retry_ms = RECONNECT_MIN_MS;
+        atomic_store(&s_have_ip, true);
         if (s_wifi_retry_timer) {
             esp_timer_stop(s_wifi_retry_timer);
         }
         ESP_LOGI(TAG, "Wi-Fi connected, IP " IPSTR, IP2STR(&e->ip_info.ip));
+        if (s_mqtt && !atomic_load(&s_connected)) {
+            // Connect now instead of waiting out esp-mqtt's 10 s retry timer
+            // (harmless ESP_FAIL if the client isn't waiting to reconnect)
+            esp_mqtt_client_reconnect(s_mqtt);
+        }
     }
 }
 
@@ -197,12 +207,12 @@ void desk_net_start(const char *ssid, const char *pass, const char *host, int po
 
 bool desk_net_connected(void)
 {
-    return atomic_load(&s_connected);
+    return atomic_load(&s_have_ip) && atomic_load(&s_connected);
 }
 
 bool desk_net_publish_ex(const char *topic, const char *payload, int qos, bool retain)
 {
-    if (!atomic_load(&s_connected) || !s_mqtt) {
+    if (!desk_net_connected() || !s_mqtt) {
         return false;
     }
     return esp_mqtt_client_publish(s_mqtt, topic, payload, 0, qos, retain ? 1 : 0) >= 0;

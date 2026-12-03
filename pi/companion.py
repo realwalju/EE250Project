@@ -86,7 +86,7 @@ class Companion:
         self._last_elim = None
         self._last_late = None
         self._revision = 0
-        self._latest_match_id = None
+        self._recap_gen = 0  # bumped per match end, so only the newest recap is kept
         self._match_records = {}  # match_id -> (elims, won) so reboots/wins don't double-count
 
     # ---------- state ----------
@@ -149,7 +149,8 @@ class Companion:
         elims = summary.get("elims", 0)
         won = summary["result"] == "win"
         with self._lock:
-            self._latest_match_id = mid
+            self._recap_gen += 1
+            gen = self._recap_gen
             prev = self._match_records.get(mid)
             if prev is None:
                 self.session["games"] += 1
@@ -165,14 +166,15 @@ class Companion:
                     self.session["wins"] -= 1
             self._match_records[mid] = (elims, won)
         revision = self.react("win" if won else "loss")
-        threading.Thread(target=self._recap, args=(summary, revision), daemon=True).start()
+        threading.Thread(target=self._recap, args=(summary, revision, gen), daemon=True).start()
 
-    def _recap(self, summary, revision):
+    def _recap(self, summary, revision, gen):
         text = self._llm_recap(summary) or self._template_recap(summary)
         with self._lock:
-            # A slow response must not replace a newer match's recap, or the
-            # current face/message after another game event or button press.
-            if summary["match_id"] != self._latest_match_id:
+            # A slow response must not replace a newer recap (another match, or
+            # this match's squad win after your loss), or the current
+            # face/message after another game event or button press.
+            if gen != self._recap_gen:
                 return
             self.last_recap = {"match_id": summary["match_id"], "text": text, "ts": time.time()}
             if revision != self._revision:

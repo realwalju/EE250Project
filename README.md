@@ -49,7 +49,7 @@ docs/
 | `desk/input/button` | Sensor board -> Pi | `{"id":"clip","press":"short"}` |
 | `desk/sensors` | Sensor board -> Pi | `{"temp_c":23.4,"vib":2}` |
 | `desk/notify` | Pi -> sensor board | `{"msg":1}` (LED double-blinks) |
-| `desk/status/<id>` | ESP32s -> Pi | `{"online":true}` (birth + LWT) |
+| `desk/status/<id>` | ESP32s, detector -> Pi | `{"online":true}` (birth + LWT) |
 
 ## Setup
 

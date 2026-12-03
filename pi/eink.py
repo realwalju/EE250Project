@@ -433,8 +433,8 @@ class EinkDisplay:
                     return
                 state, self.pending, self.pending_force = self.pending, None, False
             first = False
-            img = render(state, self.size)
             try:
+                img = render(state, self.size)  # inside the try: a render error must not leave busy=True forever
                 if self.backend:
                     self.backend.show(img)
                 else:

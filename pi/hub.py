@@ -41,6 +41,7 @@ GAME_EFFECTS = {
     "victory": "victory",
 }
 MATCH_END_EVENTS = {"eliminated", "victory", "match_end"}
+GAME_EVENTS = {"match_start", "elim", "knocked", "eliminated", "victory", "match_end"}
 
 
 class TiltDetector:
@@ -232,6 +233,7 @@ class Hub:
     NON_GAMING_END_S = 90.0   # close stale "playing" match if Fortnite isn't focused this long
     COMMIT_INTERVAL_S = 30.0  # batch high-frequency telemetry commits to protect Pi SD card
     SENSOR_LOG_S = 10.0       # log idle sensor rows to SQLite at most every 10 s
+    POST_MATCH_GRACE = 20.0   # s after a match ends: stray elim/knocked don't start a new one
 
     @staticmethod
     def _clock():
@@ -249,6 +251,7 @@ class Hub:
         self.devices = {}
         self._last_sensor_mono = None
         self._not_gaming_since = None
+        self._last_end = None  # when the last end screen was seen (see POST_MATCH_GRACE)
         self._last_commit = self._clock()
         self._last_sensor_log = -1e9
         self.feed = deque(maxlen=500)  # recent events for the dashboard
@@ -287,7 +290,13 @@ class Hub:
 
     def feed_since(self, since):
         with self.lock:
-            events = [e for e in self.feed if e["id"] > since][-50:]
+            events = [e for e in self.feed if e["id"] > since]
+            if since <= 0:
+                events = events[-50:]  # first load: just the newest
+            elif len(events) > 50:
+                # catching up: oldest first, the page picks up the rest next poll
+                events = events[:50]
+                return {"last_id": events[-1]["id"], "events": events}
             return {"last_id": self.feed_id, "events": events}
 
     def web_state(self):
@@ -390,11 +399,28 @@ class Hub:
 
     def on_game(self, data, now):
         etype = data.get("type")
+        if not isinstance(etype, str) or etype not in GAME_EVENTS:
+            print(f"ignoring unknown game event: {etype!r}")
+            return
         self._not_gaming_since = None
         print(f"game: {etype}")
         self.add_feed("game", data)
+        if etype == "match_start" and self.match.state == "playing" \
+                and now - self.match.stats["start"] >= MatchState.SAME_BUS:
+            # The end screen was missed: save the old match before the new one replaces it
+            old = self.match.force_end(now, reason="next_bus")
+            if old:
+                self.on_match_end(old, now)
+        if etype in ("elim", "knocked") and self.match.state == "lobby" \
+                and self._last_end is not None and now - self._last_end < self.POST_MATCH_GRACE:
+            # A late kill popup or knocked bar right after the match ended:
+            # don't open a phantom new match for it
+            print(f"  (not counted: {etype} just after the match ended)")
+            return
         was_in_match = self.match.in_match
         summary = self.match.on_event(etype, now)
+        if etype in ("victory", "match_end") and self.match.state == "lobby":
+            self._last_end = now  # an end screen was seen (see POST_MATCH_GRACE)
         if self.match.ignored:
             # e.g. a teammate's death screen while you spectate, or the bus
             # prompt seen again: logged, but no reaction, stats or new match
@@ -443,12 +469,19 @@ class Hub:
             vib = 0
         if self.tilt.on_vibration(vib, now):
             self.on_tilt()
-        expired = self.match.expire_if_needed(now)
-        if expired:
-            print("auto-ending stale match (MAX_MATCH exceeded)")
-            self.on_match_end(expired, now)
-        if self.match.state == "lobby" and not self.study_mode:
-            self.companion.check_late_night()
+        self.tick(now)
+
+    def tick(self, now=None):
+        """Periodic housekeeping (also run by a timer in main(), so it works
+        without the sensor board): close over-long matches, late-night nudge."""
+        now = self._clock() if now is None else now
+        with self.lock:
+            expired = self.match.expire_if_needed(now)
+            if expired:
+                print("auto-ending stale match (MAX_MATCH exceeded)")
+                self.on_match_end(expired, now)
+            if self.match.state == "lobby" and not self.study_mode:
+                self.companion.check_late_night()
 
     def on_button(self, data, now):
         button_id = data.get("id")
@@ -545,6 +578,16 @@ def main():
     if display:
         threading.Thread(target=eink_timer, daemon=True).start()
 
+    def housekeeping():
+        while True:
+            time.sleep(15)
+            try:
+                hub.tick()
+            except Exception as e:
+                print(f"housekeeping error: {e}")
+
+    threading.Thread(target=housekeeping, daemon=True).start()
+
     def on_connect(client, userdata, flags, reason_code, properties):
         print(f"connected to {args.broker} ({reason_code})")
         client.subscribe([
@@ -560,7 +603,10 @@ def main():
         except (UnicodeDecodeError, json.JSONDecodeError):
             print(f"bad payload on {msg.topic}: {msg.payload!r}")
             return
-        hub.handle(msg.topic, data)
+        try:
+            hub.handle(msg.topic, data)
+        except Exception as e:  # one bad message must not stop the MQTT loop
+            print(f"error handling {msg.topic} {data!r}: {e!r}")
 
     client.on_connect = on_connect
     client.on_message = on_message
