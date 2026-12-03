@@ -138,6 +138,17 @@ COOLDOWNS["match_start"] = 90.0
 # You stay knocked for up to a minute and the red bar drops out of detection
 # now and then; a revive takes ~10 s, so a real second knock can't come sooner.
 COOLDOWNS["knocked"] = 15.0
+# After a win the badge, the summary screen and the menus behind it come and
+# go for a minute; a new match can't be won within 5 minutes anyway.
+COOLDOWNS["victory"] = 300.0
+
+# The kill that wins the match is never on screen: the HUD disappears the
+# instant the last enemy dies and the crown/victory animation plays, with no
+# banner, popup or counter update. So a victory while you're alive (HUD seen
+# just before, not dead or spectating) counts one final kill, sent before the
+# victory event so the Pi still counts it in the match. Turn this off if
+# your teammates often get the last kill.
+VICTORY_KILL = True
 
 # Seconds an event must be completely gone before it can count again. The
 # knocked bar is on screen the whole time you're down - a couple of missed
@@ -514,6 +525,10 @@ HUD_DIR = os.path.join(TEMPLATE_DIR, "hud")   # kill_icon.png + digits.png (0-9 
 HUD_REF_H = 1080          # HUD coordinates below are for a 1080-tall 16:9 HUD
 HUD_BOX = (420, 140)      # top-right area searched for the kill counter (w, h)
 DIGIT_MIN_SIM = 0.75
+# The best digit must beat the runner-up by this much. On a pale background a
+# "5" can merge with a bright pixel and look like a "6" (0.92 vs 0.88), while
+# clean reads win by ~0.2.
+DIGIT_MARGIN = 0.06
 
 
 def load_hud(folder=HUD_DIR):
@@ -590,7 +605,7 @@ def read_kills(frame_bgr, hud):
         g = (g - g.mean()) / (g.std() + 1e-6); g = g.ravel() / (np.linalg.norm(g) + 1e-6)
         sims = hud["digits"] @ g
         best = int(sims.argmax())
-        if sims[best] < DIGIT_MIN_SIM or np.sort(sims)[-2] > sims[best] - 0.03:
+        if sims[best] < DIGIT_MIN_SIM or np.sort(sims)[-2] > sims[best] - DIGIT_MARGIN:
             return None
         value += str(best)
     return int(value)
@@ -648,6 +663,50 @@ class KillCounterTracker:
             new, self.own = value - self.own, value
             return new
         return 0
+
+
+class HeldKills:
+    """Pairs banner/popup kills with the HUD kill counter while it's readable.
+
+    The counter is trusted, so a banner kill is held instead of sent. It's
+    dropped once the counter counts it (the counter often sees a kill a moment
+    before its banner, so a banner right after a counter kill is that kill).
+    If the counter goes unreadable right after the banner and never confirms
+    it, it's sent after `wait` s. If the counter kept reading and didn't go
+    up, the banner was wrong and is dropped."""
+
+    def __init__(self, wait=8.0, dark=2.0):
+        self.wait, self.dark = wait, dark
+        self.held = []      # times of banner kills waiting for the counter
+        self.counted = []   # times of counter kills no banner has been paired with yet
+
+    def clear(self):
+        self.held.clear()
+        self.counted.clear()
+
+    def banner(self, n, now):
+        """n banner kills while the counter is readable. Returns how many
+        were already counted by it."""
+        self.counted = [t for t in self.counted if now - t < self.wait]
+        paired = min(n, len(self.counted))
+        del self.counted[:paired]
+        self.held += [now] * (n - paired)
+        return paired
+
+    def counter(self, n, now):
+        """n new kills from the counter (they're sent either way)."""
+        confirmed = min(n, len(self.held))
+        del self.held[:confirmed]
+        self.counted += [now] * (n - confirmed)
+
+    def due(self, now, last_read):
+        """Held kills whose wait is over: [(time, send?)]. send is True when
+        the counter hasn't been read since shortly after that kill."""
+        out = []
+        while self.held and now - self.held[0] >= self.wait:
+            t = self.held.pop(0)
+            out.append((t, last_read < t + self.dark))
+        return out
 
 
 # ---------- PC activity (Windows) ----------
@@ -785,15 +844,18 @@ def run_live(args, templates, hud=None):
 
     confirm = ConfirmFilter(frames=CONFIRM_FRAMES, cooldown=COOLDOWNS, end_after=END_AFTER)
     banner_kills, popup_kills, merger = KillCounter(), KillCounter(), KillMerger()
-    counter = KillCounterTracker()
+    # 5 identical reads (~0.5 s) before a new value counts: kills never go
+    # away, so waiting costs nothing, and a misread digit rarely lasts that long
+    counter = KillCounterTracker(stable=5)
+    last_kill = [-1e9]      # when an elim was last sent
+
+    def send_elims(n, now):
+        for _ in range(n):
+            publish(T_GAME, {"type": "elim"})
+        last_kill[0] = now
+
     COUNTER_FRESH = 6.0  # s: banners only count when the kill counter hasn't been readable this long
-    # A banner kill held back for the counter is still sent if the counter
-    # goes unreadable right after it (new HUD look, effect over it) and so
-    # never confirms it. If the counter keeps reading and doesn't go up, the
-    # banner was wrong and is dropped.
-    COUNTER_CONFIRM = 8.0   # s to wait for the counter to confirm a held-back kill
-    COUNTER_DARK = 2.0      # counter not read since this long after the kill = it went dark
-    held = []               # times of banner/popup kills waiting for the counter
+    held = HeldKills()
     pool = make_pool()
     saver = None
     if args.save_every:
@@ -862,6 +924,16 @@ def run_live(args, templates, hud=None):
                         if spectating and event == "knocked":
                             print("(teammate knocked while spectating - not sent)")
                             continue
+                        if event == "victory" and VICTORY_KILL:
+                            alive = not counter.dead and not spectating \
+                                and start - counter.last_read_time < COUNTER_FRESH
+                            if alive and start - last_kill[0] >= 3.0:
+                                send_elims(1, start)   # before "victory", see VICTORY_KILL
+                                print("EVENT: elim x1  (the kill that won the match)")
+                                note("EVENT elim x1 victory kill (HUD hidden by the win)", frame, "elim")
+                            elif not alive:
+                                note("victory while dead/spectating or HUD unseen: no final kill added")
+                            held.clear()  # the final kill's banner, if seen, is covered above
                         publish(T_GAME, {"type": event})
                         print(f"EVENT: {event}  (score {scores[event]:.2f})")
                         if event == "eliminated":
@@ -883,8 +955,9 @@ def run_live(args, templates, hud=None):
                         if (nb or np_) and not n:
                             note(f"elim {'banner' if nb else 'popup'} x{nb or np_} = kill already counted")
                         if n and start - counter.last_read_time < COUNTER_FRESH:
-                            note(f"banner/popup elim x{n} (kill counter is used instead)")
-                            held.extend([start] * n)
+                            paired = held.banner(n, start)
+                            note(f"banner/popup elim x{n} (kill counter is used instead"
+                                 + (f"; {paired} already counted by it)" if paired else ")"))
                             n = 0
                         elif n and (spectating or counter.dead):
                             print(f"(teammate's elim x{n} while spectating/dead - not sent)")
@@ -892,8 +965,7 @@ def run_live(args, templates, hud=None):
                             n = 0
                         elif n:
                             counter.add_external(n)
-                            for _ in range(n):
-                                publish(T_GAME, {"type": "elim"})
+                            send_elims(n, start)
                             print(f"EVENT: elim x{n}  (on screen {scores.kills}, score {scores.kill_score:.2f})")
                             note(f"EVENT elim x{n} on_screen={scores.kills} score={scores.kill_score:.2f}", frame, "elim")
                     if hud and not spectating:
@@ -901,22 +973,20 @@ def run_live(args, templates, hud=None):
                         before = counter.own
                         n = counter.update(value, start)
                         if n:
-                            del held[:n]   # the counter confirmed these
-                            for _ in range(n):
-                                publish(T_GAME, {"type": "elim"})
+                            held.counter(n, start)
+                            send_elims(n, start)
                             print(f"EVENT: elim x{n}  (kill counter {before} -> {counter.own})")
                             note(f"EVENT elim x{n} kill_counter {before}->{counter.own}", frame, "elim")
                         elif counter.repeats == counter.stable and value != before:
                             note(f"kill counter reads {value} (own {counter.own}, dead={counter.dead})")
 
                     # Held-back kills the counter never confirmed
-                    while held and start - held[0] >= COUNTER_CONFIRM:
-                        t = held.pop(0)
+                    for t, unreadable in held.due(start, counter.last_read_time):
                         if counter.dead or spectating:
                             note("held elim dropped (dead/spectating)")
-                        elif counter.last_read_time < t + COUNTER_DARK:
+                        elif unreadable:
                             counter.add_external(1)
-                            publish(T_GAME, {"type": "elim"})
+                            send_elims(1, start)
                             print("EVENT: elim x1  (banner; kill counter went unreadable)")
                             note("EVENT elim x1 banner, kill counter unreadable since the kill", frame, "elim")
                         else:

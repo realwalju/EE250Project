@@ -515,7 +515,7 @@ def test_eink_render():
 
 
 # ---------- detector ----------
-from detector import ConfirmFilter, KillCounter, KillMerger, KillCounterTracker  # noqa: E402
+from detector import ConfirmFilter, KillCounter, KillMerger, KillCounterTracker, HeldKills  # noqa: E402
 
 
 def test_confirm_filter_counts_each_appearance_once():
@@ -673,6 +673,35 @@ def test_kill_counter_zero_kill_teammate_does_not_clear_dead():
     assert t.dead and t.own == 2
     t.reset(own=0)
     assert not t.dead and sum(_reads(t, [1, 1, 1])) == 1
+
+
+def test_held_banner_counted_by_the_counter_first_is_not_sent_again():
+    # the counter sees the kill, its banner shows a moment later, then the HUD
+    # goes unreadable (e.g. the skull changes look): still one kill
+    h = HeldKills()
+    h.counter(1, 10.0)
+    assert h.banner(1, 10.4) == 1
+    assert h.due(30.0, last_read=10.4) == []
+
+
+def test_held_banner_confirmed_by_the_counter_is_dropped():
+    h = HeldKills()
+    h.banner(1, 10.0)
+    h.counter(1, 10.5)
+    assert h.due(30.0, last_read=29.0) == []
+
+
+def test_held_banner_is_sent_when_the_counter_goes_dark():
+    h = HeldKills()
+    h.banner(1, 10.0)
+    assert h.due(17.0, last_read=10.1) == []                  # still waiting
+    assert h.due(18.5, last_read=10.1) == [(10.0, True)]
+
+
+def test_held_banner_is_dropped_when_the_counter_never_goes_up():
+    h = HeldKills()
+    h.banner(1, 10.0)
+    assert h.due(18.5, last_read=18.4) == [(10.0, False)]     # a false banner
 
 
 def test_kill_counter_started_mid_game_doesnt_send_old_kills():
