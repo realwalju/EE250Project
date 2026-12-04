@@ -24,6 +24,11 @@ def create_app(hub):
         since = request.args.get("since", default=0, type=int)
         return jsonify(hub.feed_since(since))
 
+    @app.post("/api/reset")
+    def reset():
+        hub.reset_stats()
+        return jsonify(hub.web_state())
+
     @lru_cache(maxsize=32)
     def face_bytes(mood):
         from eink import face_png  # imported here so the dashboard works without Pillow
@@ -63,10 +68,17 @@ DASHBOARD_HTML = """<!doctype html>
   td, th { text-align: left; padding: 6px 4px; border-bottom: 1px solid #22272e; }
   .win { color: #f5c542; } .loss { color: #e05555; }
   #status.ok { color: #4caf50; } #status.bad { color: #e05555; }
+  .header-right { display: flex; align-items: center; gap: 16px; }
+  #reset { background: #2a2f36; color: #e8e8e8; border: 1px solid #3a414b; border-radius: 8px;
+           padding: 6px 12px; font: inherit; cursor: pointer; }
+  #reset:hover { background: #3a2226; border-color: #e05555; }
+  #reset:disabled { opacity: .5; cursor: default; }
   .wide { grid-column: 1 / -1; }
   @media (min-width: 960px) { .wide { grid-column: span 2; } }
 </style></head><body>
-<header><h1>Fortnite Desk Companion</h1><span id="status" class="bad">connecting...</span></header>
+<header><h1>Fortnite Desk Companion</h1>
+  <div class="header-right"><button id="reset" type="button">Reset stats</button>
+  <span id="status" class="bad">connecting...</span></div></header>
 <div class="grid">
   <div class="card"><h2>Now</h2>
     <div class="big" id="mode">-</div>
@@ -107,7 +119,7 @@ async function poll() {
     $('elims').textContent = s.match ? s.match.elims : '-';
     $('knocks').textContent = s.match ? s.match.knocks : '-';
     const ss = s.companion.session;
-    $('session').textContent = `${ss.games} games, ${ss.wins} wins, ${ss.elims} elims`;
+    $('session').textContent = `${ss.games} games, ${ss.wins} wins, ${ss.elims} elims, ${ss.tilts} tilts`;
     const a = s.activity || {};
     $('app').textContent = a.app ? (a.gaming ? 'Fortnite' : a.app.slice(0, 30)) : '-';
     $('mood').textContent = s.companion.mood;
@@ -144,6 +156,16 @@ async function poll() {
     lastId = ev.last_id;
   } catch (err) { $('status').textContent = 'offline'; $('status').className = 'bad'; }
 }
+$('reset').addEventListener('click', async () => {
+  if (!confirm('Reset all recorded stats? This clears the match history and session counts.')) return;
+  $('reset').disabled = true;
+  try {
+    const r = await fetch('/api/reset', { method: 'POST' });
+    if (!r.ok) throw new Error(r.status);
+    poll();
+  } catch (err) { alert('Reset failed - is the hub running?'); }
+  finally { $('reset').disabled = false; }
+});
 poll(); setInterval(poll, 1000);
 </script></body></html>
 """

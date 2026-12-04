@@ -54,7 +54,7 @@ class TiltDetector:
     - cooldown:     minimum time between tilt alerts (s)
     """
 
-    def __init__(self, event_window=10.0, vib_window=5.0, vib_threshold=6, cooldown=30.0):
+    def __init__(self, event_window=15.0, vib_window=5.0, vib_threshold=4, cooldown=30.0):
         self.event_window = event_window
         self.vib_window = vib_window
         self.vib_threshold = vib_threshold
@@ -324,6 +324,20 @@ class Hub:
                 "matches": matches,
                 "last_id": self.feed_id,
             }
+
+    def reset_stats(self):
+        """Dashboard "Reset stats": clear match history, clips and session counters.
+        A match still being played (or spectated) is kept so it's saved when it ends."""
+        with self.lock:
+            self.db.execute("DELETE FROM matches")
+            self.db.execute("DELETE FROM clips")
+            self.db.commit()
+            if self.match.state == "lobby":
+                self.match = MatchState(0)  # ids restart at 1; no late win for a wiped match
+            self.companion.reset_session()
+            self.add_feed("reset", {"stats": "cleared"})
+        print("Stats reset from the dashboard")
+        self.refresh_eink(force=True)
 
     def eink_state(self):
         with self.lock:

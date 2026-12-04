@@ -59,6 +59,16 @@ def test_tilt_needs_both_signals():
     assert t.on_vibration(6, 3.0)                 # knocked + slams: tilt
 
 
+def test_tilt_default_sensitivity():
+    t = TiltDetector()
+    t.on_game_event("knocked", 0.0)
+    assert not t.on_vibration(3, 1.0)             # a bump or two isn't tilt
+    assert t.on_vibration(1, 2.0)                 # 4 slams after the knock: tilt
+    t = TiltDetector()
+    t.on_game_event("eliminated", 0.0)
+    assert t.on_vibration(4, 14.0)                # still counts 14 s after dying
+
+
 def test_tilt_window_and_cooldown():
     t = TiltDetector(event_window=10, vib_window=5, vib_threshold=6, cooldown=30)
     t.on_game_event("knocked", 0.0)
@@ -474,6 +484,38 @@ def test_web_api():
     assert any(e["kind"] == "effect" and e["data"]["effect"] == "victory" for e in feed["events"])
     assert client.get(f"/api/events?since={feed['last_id']}").get_json()["events"] == []
     assert client.get("/").status_code == 200
+
+
+def test_web_reset_clears_stats_and_restarts_match_ids():
+    pytest.importorskip("flask")
+    from web import create_app
+    hub, _ = make_hub()
+    play_demo(hub)
+    hub.handle(T_BUTTON, {"id": "clip"}, 2000.0)
+    client = create_app(hub).test_client()
+    assert client.get("/api/state").get_json()["matches"]
+    state = client.post("/api/reset").get_json()
+    assert state["matches"] == []
+    assert state["companion"]["session"] == {"games": 0, "wins": 0, "elims": 0, "tilts": 0}
+    assert state["companion"]["last_recap"] is None
+    assert hub.db.execute("SELECT COUNT(*) FROM clips").fetchone()[0] == 0
+    assert hub.feed[-1]["kind"] == "reset"
+    _game(hub, "match_start", 5000)
+    _game(hub, "eliminated", 5100)
+    assert [m["match_id"] for m in _saved_matches(hub)] == [1]
+
+
+def test_reset_mid_match_keeps_the_current_match():
+    hub, _ = make_hub()
+    _game(hub, "match_start", 0)
+    _game(hub, "eliminated", 100)
+    _game(hub, "match_start", 200)
+    _game(hub, "elim", 210)
+    hub.reset_stats()
+    _game(hub, "eliminated", 300)
+    saved = _saved_matches(hub)
+    assert [m["match_id"] for m in saved] == [2] and saved[0]["elims"] == 1
+    assert hub.companion.snapshot()["session"]["games"] == 1
 
 
 def test_llm_recap_reads_env_model_and_skips_thinking_block(monkeypatch):

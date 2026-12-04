@@ -112,6 +112,14 @@ class Companion:
                 self.session["tilts"] += 1
         return self._say(mood, random.choice(REACTIONS[kind]).format(**fmt), urgent=kind not in SOFT)
 
+    def reset_session(self):
+        """Zero the session stats (dashboard reset). Pending recaps are dropped."""
+        with self._lock:
+            self.session = {"games": 0, "wins": 0, "elims": 0, "tilts": 0}
+            self._match_records.clear()
+            self.last_recap = None
+            self._recap_gen += 1
+
     def reset_match(self):
         with self._lock:
             self._last_elim = None
