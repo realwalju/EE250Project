@@ -62,11 +62,11 @@ def test_tilt_needs_both_signals():
 def test_tilt_default_sensitivity():
     t = TiltDetector()
     t.on_game_event("knocked", 0.0)
-    assert not t.on_vibration(3, 1.0)             # a bump or two isn't tilt
-    assert t.on_vibration(1, 2.0)                 # 4 slams after the knock: tilt
+    assert not t.on_vibration(1, 1.0)             # a single bump isn't tilt
+    assert t.on_vibration(1, 2.0)                 # 2 slams after the knock: tilt
     t = TiltDetector()
     t.on_game_event("eliminated", 0.0)
-    assert t.on_vibration(4, 14.0)                # still counts 14 s after dying
+    assert t.on_vibration(2, 14.0)                # still counts 14 s after dying
 
 
 def test_tilt_window_and_cooldown():

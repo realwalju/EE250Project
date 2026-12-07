@@ -54,7 +54,7 @@ class TiltDetector:
     - cooldown:     minimum time between tilt alerts (s)
     """
 
-    def __init__(self, event_window=15.0, vib_window=5.0, vib_threshold=4, cooldown=30.0):
+    def __init__(self, event_window=15.0, vib_window=5.0, vib_threshold=2, cooldown=30.0):
         self.event_window = event_window
         self.vib_window = vib_window
         self.vib_threshold = vib_threshold
@@ -239,12 +239,13 @@ class Hub:
     def _clock():
         return time.monotonic()
 
-    def __init__(self, publish, db_path="desk.db", display=None, publish_retained=None):
+    def __init__(self, publish, db_path="desk.db", display=None, publish_retained=None,
+                 tilt_threshold=None):
         self.publish = publish  # publish(topic, dict) - injected so logic is testable
         self.publish_retained = publish_retained
         self.display = display  # EinkDisplay or None
         self.lock = threading.RLock()  # MQTT, Flask and recap threads all touch hub state
-        self.tilt = TiltDetector()
+        self.tilt = TiltDetector() if tilt_threshold is None else TiltDetector(vib_threshold=tilt_threshold)
         self.study_mode = False
         self.latest_sensors = {}
         self.latest_activity = {}
@@ -546,6 +547,8 @@ def main():
     parser.add_argument("--eink-model", help="Waveshare driver name (default epd7in3e, our 7.3\" Spectra 6), or inky")
     parser.add_argument("--eink-color", choices=["auto", "mono", "color"], default="auto",
                         help="force black/white or colour output for a Waveshare panel")
+    parser.add_argument("--tilt-threshold", type=int, default=None,
+                        help="vibration pulses after a knock/death that count as a desk slam (default 2)")
     args = parser.parse_args()
     load_env()  # pi/.env: API key, EINK_MODEL
 
@@ -562,7 +565,8 @@ def main():
         from eink import EinkDisplay
         color = {"auto": None, "mono": False, "color": True}[args.eink_color]
         display = EinkDisplay(min_interval=20, model=args.eink_model, color=color)
-    hub = Hub(publish, args.db, display=display, publish_retained=publish_retained)
+    hub = Hub(publish, args.db, display=display, publish_retained=publish_retained,
+              tilt_threshold=args.tilt_threshold)
 
     # Web dashboard in a background thread
     from web import create_app

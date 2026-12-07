@@ -89,7 +89,7 @@ TEMPLATE_REGIONS = [
     ("elim/*quad_elim*", KILL_BANNER),
     ("eliminated/*eliminated_by_top*", (0.25, 0.0, 0.50, 0.25)),
     ("eliminated/*you_placed*", (0.25, 0.30, 0.50, 0.45)),
-    ("victory/*victory_badge*", (0.30, 0.0, 0.40, 0.30)),  # "#1 VICTORY ROYALE" badge, top centre
+    ("victory/*victory_badge*", (0.30, 0.0, 0.40, 0.30)),  # "#1 VICTORY ROYALE" / "#1 INFINITE ROYALE" badge, top centre
     ("match_start/*", (0.42, 0.42, 0.36, 0.26)),  # "Space TO JUMP" on the bus, right of the crosshair
 ]
 
